@@ -1,0 +1,567 @@
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { Readable } from 'stream';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import { timingSafeEqual, webcrypto } from 'crypto';
+import {
+  IDBFactory, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBDatabase,
+  IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBVersionChangeEvent,
+} from 'fake-indexeddb';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const CACHE_DIR = path.join(__dirname, 'cache');
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+const EXTRACTOR_API_TOKEN = process.env.EXTRACTOR_API_TOKEN || '';
+if (process.env.NODE_ENV === 'production' && EXTRACTOR_API_TOKEN.length < 32) {
+  throw new Error('EXTRACTOR_API_TOKEN must be at least 32 characters in production');
+}
+
+const app = express();
+app.use(express.json({ limit: '256kb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+function requireExtractorToken(req, res, next) {
+  if (!EXTRACTOR_API_TOKEN) return next();
+  const provided = Buffer.from(req.get('authorization') || '');
+  const expected = Buffer.from(`Bearer ${EXTRACTOR_API_TOKEN}`);
+  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  next();
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+async function getText(url, referer, timeoutMs = 20000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': UA,
+        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        ...(referer ? { Referer: referer } : {}),
+      },
+      redirect: 'follow',
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    return await res.text();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* AbyssPlayer decryptor (AES-CTR config, executed by their own JS)    */
+/* ------------------------------------------------------------------ */
+
+let bundles = null;
+async function getBundles() {
+  if (bundles) return bundles;
+  const files = ['core.bundle.js', 'lite.bundle.js'];
+  const out = {};
+  for (const f of files) {
+    const p = path.join(CACHE_DIR, f);
+    if (!fs.existsSync(p) || fs.statSync(p).size < 10000) {
+      const txt = await getText(`https://iamcdn.net/player-v2/${f}`);
+      fs.writeFileSync(p, txt);
+    }
+    out[f] = fs.readFileSync(p, 'utf8');
+  }
+  bundles = out;
+  return bundles;
+}
+
+function decryptAbyss(slug, datasB64, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (payload) => { if (!done) { done = true; resolve(payload); } };
+
+    let datas;
+    try {
+      datas = JSON.parse(Buffer.from(datasB64, 'base64').toString('latin1'));
+    } catch (e) {
+      return finish({ error: 'bad config blob' });
+    }
+
+    const vc = new VirtualConsole();
+    const captured = [];
+    let dom;
+    try {
+      dom = new JSDOM(`<!doctype html><html><body>
+        <div id="player"><div class="loader"><span></span></div></div>
+        <div id="overlay"><div id="playback"></div></div></body></html>`, {
+        url: `https://player.abyss.to/${slug}`,
+        referrer: 'https://www.cinebeta.net/',
+        pretendToBeVisual: true,
+        runScripts: 'outside-only',
+        virtualConsole: vc,
+      });
+    } catch (e) {
+      return finish({ error: 'dom init failed: ' + e.message });
+    }
+
+    const w = dom.window;
+    try { Object.defineProperty(w, 'crypto', { value: webcrypto, configurable: true }); } catch {}
+    if (typeof w.URL.createObjectURL !== 'function') {
+      w.URL.createObjectURL = () => 'blob:abyssplayer-subtitle';
+    }
+    try {
+      Object.defineProperty(w, 'indexedDB', { value: new IDBFactory(), configurable: true });
+      const idb = { IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBVersionChangeEvent };
+      for (const [k, v] of Object.entries(idb)) w[k] = v;
+    } catch {}
+
+    const stubPlayer = () => ({
+      setup(opts) { captured.push(opts); },
+      getState() { return 'idle'; }, getCurrentTime() { return 0; }, getDuration() { return 0; },
+      play() {}, pause() {}, remove() {}, load() {},
+      on() { return this; }, off() { return this; }, once() { return this; },
+      addButton() {}, removeButton() {},
+      getContainer() { return w.document.getElementById('player'); },
+      resize() {}, seek() {}, setVolume() {}, getVolume() { return 100; },
+      getMute() { return false; }, setMute() {}, getFullscreen() { return false; },
+      getCurrentQuality() { return 0; }, getQualityLevels() { return []; },
+      getCaptions() { return []; }, getPlaylist() { return []; }, getPlaylistItem() { return {}; },
+      getWidth() { return 1280; }, getHeight() { return 720; },
+    });
+    const jwStub = (sel) => {
+      if (jwStub.instances.has(String(sel))) return jwStub.instances.get(String(sel));
+      const inst = stubPlayer();
+      jwStub.instances.set(String(sel), inst);
+      return inst;
+    };
+    jwStub.instances = new Map();
+
+    w.fetch = async () => { throw new Error('offline'); };
+    w.open = () => ({ focus() {}, closed: false });
+    w.jwplayer = jwStub;
+
+    let poll;
+    let latestSources = [];
+    let previousSources = '';
+    let stableSince = 0;
+    const abort = setTimeout(() => {
+      if (poll) clearInterval(poll);
+      try { dom.window.close(); } catch {}
+      finish(latestSources.length ? { sources: latestSources } : { error: 'decrypt timeout' });
+    }, timeoutMs);
+
+    getBundles().then(({ 'core.bundle.js': core, 'lite.bundle.js': lite }) => {
+      try { w.eval(core); } catch (e) { /* partial ok */ }
+      try { w.eval(lite); } catch (e) { /* partial ok */ }
+      if (typeof w.SoTrym !== 'function') throw new Error('SoTrym missing');
+      w.SoTrym(datas);
+      try { w.dispatchEvent(new w.Event('load')); } catch {}
+
+      poll = setInterval(() => {
+        const byUrl = new Map();
+        for (const cfg of captured) {
+          const sources = Array.isArray(cfg?.sources) ? cfg.sources : Array.isArray(cfg?.playlist) ? cfg.playlist : [];
+          for (const source of sources) {
+            if (!source?.file) continue;
+            const url = String(source.file).startsWith('//') ? 'https:' + source.file : String(source.file);
+            if (!byUrl.has(url)) {
+              byUrl.set(url, {
+                label: String(source.label || '').trim() || (/720/.test(url) ? 'HD' : 'SD'),
+                url,
+              });
+            }
+          }
+        }
+        if (!byUrl.size) return;
+
+        latestSources = [...byUrl.values()];
+        const signature = JSON.stringify(latestSources);
+        if (signature !== previousSources) {
+          previousSources = signature;
+          stableSince = Date.now();
+          return;
+        }
+        if (Date.now() - stableSince < 750) return;
+
+        clearInterval(poll);
+        clearTimeout(abort);
+        try { dom.window.close(); } catch {}
+        finish({ sources: latestSources });
+      }, 150);
+    }).catch(e => {
+      clearTimeout(abort);
+      if (poll) clearInterval(poll);
+      try { dom.window.close(); } catch {}
+      finish({ error: 'bundle load: ' + e.message });
+    });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Extraction                                                          */
+/* ------------------------------------------------------------------ */
+
+const resultCache = new Map(); // slug -> { at, data }
+const CACHE_TTL = 30 * 60 * 1000;
+
+async function extractAbyss(slug) {
+  const hit = resultCache.get(slug);
+  if (hit && Date.now() - hit.at < CACHE_TTL) return hit.data;
+
+  const html = await getText(`https://player.abyssplayer.com/${slug}`, 'https://www.cinebeta.net/');
+  const title = (html.match(/<title>([^<]*)<\/title>/i)?.[1] || '').replace(/^CINEBETA\s*-\s*/i, '').trim();
+  const m = html.match(/const\s+datas\s*=\s*"([^"]+)"/);
+  if (!m) return { slug, title, sources: [], error: 'player config not found' };
+
+  const dec = await decryptAbyss(slug, m[1]);
+  const data = { slug, title: title || slug, sources: dec.sources || [], error: dec.error || null };
+  resultCache.set(slug, { at: Date.now(), data });
+  return data;
+}
+
+function collectFromHtml(html) {
+  const slugs = new Map();   // slug -> name
+  const iframes = new Set();
+  const direct = new Set();
+
+  // server buttons: data-url + data-name on the same tag
+  for (const tag of html.match(/<button\b[^>]*>/gi) || []) {
+    const url = tag.match(/data-url="([^"]+)"/i)?.[1];
+    if (!url) continue;
+    const name = tag.match(/data-name="([^"]*)"/i)?.[1] || '';
+    const s = url.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
+    if (s) slugs.set(s, name || slugs.get(s) || '');
+    else if (/\/\/(.*\.)?cinebeta\./i.test(url)) iframes.add(url);
+  }
+
+  // any abyssplayer reference (currentSource, iframes, etc.)
+  for (const match of html.matchAll(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/gi)) {
+    if (!slugs.has(match[1])) slugs.set(match[1], '');
+  }
+
+  // plain iframes
+  for (const match of html.matchAll(/<iframe\b[^>]*\bsrc="([^"]+)"/gi)) {
+    const src = match[1];
+    if (/player\.abyssplayer\.com/i.test(src)) continue;
+    if (/^https?:\/\//i.test(src)) iframes.add(src);
+  }
+
+  // direct file urls
+  for (const match of html.matchAll(/https?:\/\/[^"'\s<>]+?\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?/gi)) {
+    direct.add(match[0]);
+  }
+
+  return { slugs, iframes, direct };
+}
+
+function collectDooplayOptions(html) {
+  const options = [];
+  for (const tag of html.match(/<li\b[^>]*class=["'][^"']*\bdooplay_player_option\b[^"']*["'][^>]*>[\s\S]*?<\/li>/gi) || []) {
+    const attrs = Object.fromEntries(
+      [...tag.matchAll(/([\w-]+)\s*=\s*(["'])(.*?)\2/gi)].map(match => [match[1].toLowerCase(), match[3]])
+    );
+    if (!attrs['data-post'] || !attrs['data-nume'] || !attrs['data-type'] || attrs['data-nume'] === 'trailer') continue;
+    const title = tag.match(/<span\b[^>]*class=["'][^"']*\btitle\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1]
+      ?.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').trim();
+    options.push({ post: attrs['data-post'], nume: attrs['data-nume'], type: attrs['data-type'], name: title || `Server ${attrs['data-nume']}` });
+  }
+  return options;
+}
+
+async function getDooplayEmbed(pageUrl, option) {
+  const page = new URL(pageUrl);
+  const response = await fetch(new URL('/wp-admin/admin-ajax.php', page), {
+    method: 'POST',
+    headers: {
+      'User-Agent': UA,
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Referer: pageUrl,
+      Origin: page.origin,
+    },
+    body: new URLSearchParams({
+      action: 'doo_player_ajax',
+      post: option.post,
+      nume: option.nume,
+      type: option.type,
+    }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error(`Player server returned HTTP ${response.status}`);
+  const payload = await response.text();
+  let data;
+  try { data = JSON.parse(payload); } catch { throw new Error('Player server returned an invalid response'); }
+  if (!data?.embed_url || typeof data.embed_url !== 'string') throw new Error('Player server did not return an embed URL');
+  return data.embed_url;
+}
+
+function extractMediaUrls(text) {
+  const urls = new Set();
+  const normalized = text.replace(/\\\//g, '/').replace(/&amp;/gi, '&');
+  for (const match of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+?\.(?:m3u8|mp4)(?:\?[^"'\s<>\\]*)?/gi)) {
+    urls.add(match[0]);
+  }
+  return [...urls];
+}
+
+function extractFrameUrls(text, baseUrl) {
+  const urls = new Set();
+  for (const match of text.matchAll(/<iframe\b[^>]*\bsrc\s*=\s*(["'])(.*?)\1/gi)) {
+    const src = match[2].replace(/&amp;/gi, '&').replace(/\\\//g, '/');
+    try { urls.add(new URL(src, baseUrl).href); } catch {}
+  }
+  return [...urls];
+}
+
+async function extractPage(pageUrl) {
+  const html = await getText(pageUrl);
+  const pageTitle = (html.match(/<title>([^<]*)<\/title>/i)?.[1] || '').trim();
+  const { slugs, iframes, direct } = collectFromHtml(html);
+  const dooplayOptions = collectDooplayOptions(html);
+
+  const episodes = [];
+  const extra = [];
+  const iframeNames = new Map();
+  const priorityFrames = new Set();
+  for (const [slug, name] of slugs) {
+    try {
+      const info = await extractAbyss(slug);
+      episodes.push({
+        name: name || info.title || slug,
+        slug,
+        title: info.title || slug,
+        playerUrl: `https://player.abyssplayer.com/${slug}`,
+        sources: info.sources.map(s => ({
+          label: s.label,
+          url: s.url,
+          referer: `https://player.abyssplayer.com/${slug}`,
+        })),
+        error: info.error,
+      });
+    } catch (e) {
+      episodes.push({ name: name || slug, slug, title: slug, sources: [], error: e.message });
+    }
+  }
+
+  for (const option of dooplayOptions) {
+    try {
+      const embedUrl = await getDooplayEmbed(pageUrl, option);
+      const slug = embedUrl.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
+      if (slug) {
+        const info = await extractAbyss(slug);
+        episodes.push({
+          name: option.name, slug, title: info.title || option.name,
+          playerUrl: `https://player.abyssplayer.com/${slug}`,
+          sources: info.sources.map(source => ({
+            label: source.label, url: source.url, referer: `https://player.abyssplayer.com/${slug}`,
+          })),
+          error: info.error,
+        });
+        continue;
+      }
+
+      const mediaUrls = extractMediaUrls(embedUrl);
+      if (mediaUrls.length) {
+        for (const url of mediaUrls) extra.push({ label: option.name, url, referer: pageUrl });
+        continue;
+      }
+
+      const frameUrls = extractFrameUrls(embedUrl, pageUrl);
+      if (frameUrls.length) {
+        for (const frame of frameUrls.slice(0, 3)) {
+          iframes.add(frame);
+          iframeNames.set(frame, option.name);
+          priorityFrames.add(frame);
+        }
+      } else {
+        const frame = new URL(embedUrl, pageUrl).href;
+        iframes.add(frame);
+        iframeNames.set(frame, option.name);
+        priorityFrames.add(frame);
+      }
+    } catch (e) {
+      episodes.push({ name: option.name, title: option.name, sources: [], error: e.message });
+    }
+  }
+
+  // one level deep into non-abyss iframes for direct files
+  const framesToInspect = [...new Set([...priorityFrames, ...iframes])].slice(0, 6);
+  for (const frame of framesToInspect) {
+    try {
+      const fhtml = await getText(frame, pageUrl);
+      const mediaUrls = extractMediaUrls(fhtml);
+      for (const url of mediaUrls) {
+        extra.push({ label: iframeNames.get(frame) || 'iframe', url, referer: frame });
+      }
+      const s = fhtml.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
+      if (s) {
+        const info = await extractAbyss(s);
+        episodes.push({
+          name: info.title || s, slug: s, title: info.title || s,
+          playerUrl: `https://player.abyssplayer.com/${s}`,
+          sources: info.sources.map(x => ({ label: x.label, url: x.url, referer: `https://player.abyssplayer.com/${s}` })),
+          error: info.error,
+        });
+      } else if (iframeNames.has(frame) && !mediaUrls.length) {
+        episodes.push({
+          name: iframeNames.get(frame), title: iframeNames.get(frame), playerUrl: frame,
+          sources: [], error: 'Could not resolve a direct video source from this server',
+        });
+      }
+    } catch (e) {
+      if (iframeNames.has(frame)) episodes.push({
+        name: iframeNames.get(frame), title: iframeNames.get(frame), playerUrl: frame,
+        sources: [], error: e.message,
+      });
+    }
+  }
+
+  return {
+    page: pageUrl,
+    pageTitle,
+    episodes,
+    direct: [...direct].map(u => ({ label: 'direct', url: u, referer: pageUrl })),
+    extra,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* API                                                                 */
+/* ------------------------------------------------------------------ */
+
+app.post('/api/extract', requireExtractorToken, async (req, res) => {
+  const raw = String(req.body?.url || '').trim();
+  if (!raw) return res.status(400).json({ error: 'paste a page URL first' });
+  let target;
+  try { target = new URL(raw); } catch { return res.status(400).json({ error: 'that is not a valid URL' }); }
+  if (!/^https?:$/.test(target.protocol)) return res.status(400).json({ error: 'only http(s) URLs' });
+
+  try {
+    // direct abyssplayer link pasted?
+    const slug = raw.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
+    if (slug) {
+      const info = await extractAbyss(slug);
+      return res.json({
+        page: raw, pageTitle: info.title,
+        episodes: [{ name: info.title, slug, title: info.title, playerUrl: raw,
+          sources: info.sources.map(s => ({ ...s, referer: `https://player.abyssplayer.com/${slug}` })), error: info.error }],
+        direct: [], extra: [],
+      });
+    }
+    res.json(await extractPage(target.href));
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+function safeName(name) {
+  return String(name || 'video.mp4').replace(/[\\/:*?"<>|\r\n]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150);
+}
+
+app.get('/preview', requireExtractorToken, async (req, res) => {
+  const url = String(req.query.url || '');
+  const referer = String(req.query.ref || '');
+  if (!/^https?:\/\//i.test(url)) return res.status(400).send('bad url');
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const headers = {
+      'User-Agent': UA,
+      Accept: req.get('accept') || '*/*',
+      ...(referer ? { Referer: referer } : {}),
+      ...(req.get('range') ? { Range: req.get('range') } : {}),
+    };
+    const upstream = await fetch(url, {
+      method: req.method,
+      headers,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!upstream.ok) return res.status(502).send(`upstream ${upstream.status}`);
+
+    for (const header of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      const value = upstream.headers.get(header);
+      if (value) res.setHeader(header, value);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(upstream.status);
+    if (req.method === 'HEAD') return res.end();
+    if (!upstream.body) return res.status(502).send('upstream response had no body');
+
+    const src = Readable.fromWeb(upstream.body);
+    src.on('error', error => {
+      if (!res.headersSent) res.status(502).send(`preview stream failed: ${error.message}`);
+      else res.destroy(error);
+    });
+    src.pipe(res);
+  } catch (e) {
+    clearTimeout(timeout);
+    if (controller.signal.aborted && res.destroyed) return;
+    if (!res.headersSent) res.status(502).send('preview failed: ' + e.message);
+    else res.destroy(e);
+  }
+});
+
+app.get('/download', requireExtractorToken, async (req, res) => {
+  const url = String(req.query.url || '');
+  const referer = String(req.query.ref || '');
+  const name = safeName(req.query.name);
+  const max = Number(req.query.max) || 0;
+  if (!/^https?:\/\//i.test(url)) return res.status(400).send('bad url');
+
+  try {
+    const upstream = await fetch(url, {
+      headers: {
+        'User-Agent': UA,
+        Accept: '*/*',
+        ...(referer ? { Referer: referer } : {}),
+        Range: 'bytes=0-',
+      },
+      redirect: 'follow',
+    });
+    if (!upstream.ok || !upstream.body) return res.status(502).send(`upstream ${upstream.status}`);
+
+    const type = upstream.headers.get('content-type') || 'application/octet-stream';
+    const total = upstream.headers.get('content-range')?.split('/')?.[1] || upstream.headers.get('content-length');
+    res.setHeader('Content-Type', /video|octet/i.test(type) ? 'video/mp4' : type);
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    if (total) res.setHeader('X-File-Size', String(total));
+
+    const src = Readable.fromWeb(upstream.body);
+    if (max > 0) {
+      let sent = 0;
+      src.on('data', (chunk) => {
+        sent += chunk.length;
+        if (sent >= max) { src.destroy(); res.end(); }
+      });
+      res.setHeader('Content-Length', String(max));
+    } else if (total) {
+      res.setHeader('Content-Length', String(total));
+    }
+    src.pipe(res);
+    src.on('error', () => res.end());
+  } catch (e) {
+    if (!res.headersSent) res.status(502).send('fetch failed: ' + e.message);
+    else res.end();
+  }
+});
+
+app.get('/api/health', (_req, res) => res.json({ ok: true, port: PORT }));
+
+app.listen(PORT, HOST, () => {
+  console.log(`BJBETA extractor running: http://localhost:${PORT}`);
+  fs.writeFileSync(path.join(CACHE_DIR, 'server.pid'), String(process.pid));
+});

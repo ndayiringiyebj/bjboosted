@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "bjbeta-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-15",
+  "workers_dev": true,
+  "vars": {
+    "ALLOWED_ORIGINS": "https://ingwetvfilms.com",
+    "SOURCE_HOSTS": "cinebeta.net,player.abyssplayer.com,ingwetvfilms.com",
+    "EXTRACTOR_API_URL": "https://replace-with-your-node-service.example"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

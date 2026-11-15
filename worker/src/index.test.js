@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import worker from './index.js';
+import { createMediaToken, readMediaToken } from './media-token.js';
+
+const secret = 'local-test-signing-secret-with-32-characters';
+const serviceToken = 'local-test-service-secret-with-32-characters';
+const env = {
+  ALLOWED_ORIGINS: 'https://site.example',
+  SOURCE_HOSTS: 'cinebeta.net',
+  EXTRACTOR_API_URL: 'https://extractor.example',
+  EXTRACTOR_API_TOKEN: serviceToken,
+  MEDIA_TOKEN_SECRET: secret,
+};
+
+test('extraction authenticates to the Node service and signs returned media URLs', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamRequest;
+  globalThis.fetch = async request => {
+    upstreamRequest = request;
+    return Response.json({
+      pageTitle: 'Sample',
+      episodes: [],
+      direct: [{ label: 'HD', url: 'https://cdn.example/video.mp4' }],
+      extra: [],
+    });
+  };
+
+  try {
+    const request = new Request('https://api.example/v1/extract', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://site.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: 'https://cinebeta.net/movie/' }),
+    });
+    const response = await worker.fetch(request, env);
+    const data = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(upstreamRequest.url, 'https://extractor.example/api/extract');
+    assert.equal(upstreamRequest.headers.get('Authorization'), `Bearer ${serviceToken}`);
+    const token = new URL(data.direct[0].previewUrl).pathname.split('/').pop();
+    assert.equal(data.direct[0].url, data.direct[0].previewUrl);
+    assert.equal(data.direct[0].downloadUrl, `${data.direct[0].previewUrl}?download=1`);
+    assert.equal((await readMediaToken(token, secret)).url, 'https://cdn.example/video.mp4');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('signed media proxy forwards Range and Node-service authentication', async () => {
+  const token = await createMediaToken({
+    url: 'https://cdn.example/video.mp4',
+    ref: 'https://player.example/embed/1',
+    name: 'Sample.mp4',
+  }, secret);
+  const originalFetch = globalThis.fetch;
+  let upstreamRequest;
+  globalThis.fetch = async request => {
+    upstreamRequest = request;
+    return new Response('video bytes', {
+      status: 206,
+      headers: { 'Content-Range': 'bytes 0-10/100' },
+    });
+  };
+
+  try {
+    const request = new Request(`https://api.example/v1/media/${token}`, {
+      headers: { Range: 'bytes=0-10' },
+    });
+    const response = await worker.fetch(request, env);
+
+    assert.equal(response.status, 206);
+    assert.equal(upstreamRequest.url, 'https://extractor.example/preview?url=https%3A%2F%2Fcdn.example%2Fvideo.mp4&ref=https%3A%2F%2Fplayer.example%2Fembed%2F1');
+    assert.equal(upstreamRequest.headers.get('Authorization'), `Bearer ${serviceToken}`);
+    assert.equal(upstreamRequest.headers.get('Range'), 'bytes=0-10');
+    assert.equal(await response.text(), 'video bytes');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('signed download proxy forwards its filename and Node-service authentication', async () => {
+  const token = await createMediaToken({
+    url: 'https://cdn.example/video.mp4',
+    ref: 'https://player.example/embed/1',
+    name: 'Sample - HD.mp4',
+  }, secret);
+  const originalFetch = globalThis.fetch;
+  let upstreamRequest;
+  globalThis.fetch = async request => {
+    upstreamRequest = request;
+    return new Response('download bytes');
+  };
+
+  try {
+    const request = new Request(`https://api.example/v1/media/${token}?download=1`);
+    const response = await worker.fetch(request, env);
+    const upstreamUrl = new URL(upstreamRequest.url);
+
+    assert.equal(response.status, 200);
+    assert.equal(upstreamUrl.pathname, '/download');
+    assert.equal(upstreamUrl.searchParams.get('name'), 'Sample - HD.mp4');
+    assert.equal(upstreamRequest.headers.get('Authorization'), `Bearer ${serviceToken}`);
+    assert.equal(await response.text(), 'download bytes');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

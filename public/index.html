@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BJBETA — Video URL Extractor</title>
+<style>
+  :root { --bg:#0b0f14; --panel:#131a23; --panel2:#1a2430; --line:#243141; --txt:#e6edf3; --dim:#8b9bb0; --accent:#3b82f6; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  header { padding:28px 20px 10px; max-width:1000px; margin:0 auto; }
+  h1 { margin:0 0 4px; font-size:22px; letter-spacing:.2px; }
+  h1 span { color:var(--accent); }
+  .sub { color:var(--dim); font-size:13.5px; }
+  main { max-width:1000px; margin:0 auto; padding:14px 20px 80px; }
+  .bar { display:flex; gap:10px; margin:18px 0 6px; }
+  input[type=text] { flex:1; padding:12px 14px; border-radius:10px; border:1px solid var(--line); background:var(--panel); color:var(--txt); font-size:14px; }
+  input[type=text]:focus { outline:none; border-color:var(--accent); }
+  button { cursor:pointer; border:none; border-radius:10px; padding:12px 18px; font-size:14px; font-weight:600; background:var(--accent); color:#fff; }
+  button:disabled { opacity:.55; cursor:default; }
+  .ghost { background:var(--panel2); color:var(--txt); border:1px solid var(--line); }
+  .hint { color:var(--dim); font-size:12.5px; margin:6px 0 0; }
+  .status { margin:16px 0; font-size:14px; color:var(--dim); min-height:20px; }
+  .status.err { color:var(--err); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin:14px 0; }
+  .card h2 { margin:0 0 2px; font-size:16px; }
+  .card .meta { color:var(--dim); font-size:12.5px; margin-bottom:12px; word-break:break-all; }
+  .row { display:flex; align-items:center; gap:10px; padding:9px 0; border-top:1px dashed var(--line); flex-wrap:wrap; }
+  .ql { min-width:64px; font-weight:700; color:var(--ok); font-size:13px; }
+  .url { flex:1; min-width:220px; font:12.5px/1.4 ui-monospace,Consolas,monospace; color:#b9c7d6; word-break:break-all; }
+  .small { padding:8px 12px; font-size:12.5px; }
+  .preview-panel { flex:1 0 100%; padding-top:6px; }
+  .preview-video { display:block; width:min(100%,720px); max-height:70vh; background:#000; border-radius:10px; }
+  .preview-message { margin-top:6px; color:var(--err); font-size:12.5px; }
+  .err { color:var(--err); font-size:13px; }
+  .badge { background:#0f2a1a; color:var(--ok); border:1px solid #1d4d31; padding:2px 8px; border-radius:999px; font-size:11.5px; }
+  footer { color:var(--dim); font-size:12px; text-align:center; padding:10px 20px 30px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>BJBETA <span>Video URL Extractor</span></h1>
+  <div class="sub">Paste the page where the video is embedded (e.g. a <code>play.php?id=…</code> link). The app finds the players, decrypts them and gives you the direct file URLs.</div>
+</header>
+
+<main>
+  <div class="bar">
+    <input id="url" type="text" placeholder="https://www.cinebeta.net/reba/v/player/play.php?id=cb_…" autocomplete="off" spellcheck="false" />
+    <button id="go">Extract</button>
+  </div>
+  <p class="hint">Tip: enter a player page, an episode page, or even a direct <code>player.abyssplayer.com/…</code> link.</p>
+
+  <div id="status" class="status"></div>
+  <div id="out"></div>
+</main>
+
+<footer>Runs locally on your machine · previews and downloads are proxied with the correct Referer header</footer>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const out = $('#out'), status = $('#status'), btn = $('#go'), input = $('#url');
+
+function setStatus(t, isErr) { status.textContent = t || ''; status.className = 'status' + (isErr ? ' err' : ''); }
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function filename(title, label) {
+  const base = String(title || 'video').replace(/\.mp4$/i, '').replace(/\s*-\s*$/,'').trim() || 'video';
+  const q = String(label || '').trim();
+  return (q ? `${base} - ${q}` : base).replace(/[\\/:*?"<>|]+/g, '_') + '.mp4';
+}
+
+function renderSource(ep, s) {
+  const row = el('div', 'row');
+  row.appendChild(el('div', 'ql', s.label || 'file'));
+  row.appendChild(el('div', 'url', s.url));
+
+  const preview = el('button', 'ghost small', 'Preview');
+  const previewPanel = el('div', 'preview-panel');
+  previewPanel.hidden = true;
+  const video = document.createElement('video');
+  video.className = 'preview-video';
+  video.controls = true;
+  video.preload = 'metadata';
+  video.playsInline = true;
+  const previewMessage = el('div', 'preview-message');
+  previewPanel.append(video, previewMessage);
+  preview.onclick = () => {
+    if (!previewPanel.hidden) {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      previewPanel.hidden = true;
+      preview.textContent = 'Preview';
+      return;
+    }
+
+    const q = new URLSearchParams({ url: s.url, ref: s.referer || ep.playerUrl || '' });
+    video.src = '/preview?' + q.toString();
+    previewPanel.hidden = false;
+    preview.textContent = 'Hide preview';
+    previewMessage.textContent = '';
+    video.play().catch(error => {
+      if (error.name !== 'AbortError') previewMessage.textContent = 'Preview could not start. Try another source or download the file.';
+    });
+  };
+  video.addEventListener('error', () => {
+    previewMessage.textContent = 'Preview failed to load. This format or source may not be supported by your browser.';
+  });
+  video.addEventListener('playing', () => { previewMessage.textContent = ''; });
+
+  const dl = el('button', 'small', 'Download');
+  dl.onclick = () => {
+    const q = new URLSearchParams({ url: s.url, ref: s.referer || ep.playerUrl || '', name: filename(ep.title || ep.name, s.label) });
+    const a = document.createElement('a');
+    a.href = '/download?' + q.toString();
+    document.body.appendChild(a); a.click(); a.remove();
+    dl.textContent = 'Downloading…';
+    setTimeout(() => dl.textContent = 'Download', 2500);
+  };
+
+  const cp = el('button', 'ghost small', 'Copy URL');
+  cp.onclick = async () => {
+    try { await navigator.clipboard.writeText(s.url); cp.textContent = 'Copied!'; }
+    catch { window.prompt('Copy the URL:', s.url); }
+    setTimeout(() => cp.textContent = 'Copy URL', 1600);
+  };
+
+  row.appendChild(preview);
+  row.appendChild(dl); row.appendChild(cp);
+  row.appendChild(previewPanel);
+  return row;
+}
+
+function render(data) {
+  out.innerHTML = '';
+  const eps = (data.episodes || []).filter(e => e);
+  const extras = [...(data.direct || []), ...(data.extra || [])];
+
+  if (!eps.length && !extras.length) {
+    setStatus('No video sources found on that page.', true);
+    return;
+  }
+
+  let n = 0;
+  for (const ep of eps) {
+    const card = el('div', 'card');
+    const h = el('h2', '', ep.title || ep.name || ep.slug);
+    card.appendChild(h);
+    card.appendChild(el('div', 'meta', ep.playerUrl || ''));
+
+    if (ep.error && !ep.sources?.length) {
+      card.appendChild(el('div', 'err', 'Could not extract: ' + ep.error));
+    } else {
+      const badge = el('span', 'badge', `${ep.sources.length} source${ep.sources.length === 1 ? '' : 's'}`);
+      card.insertBefore(badge, card.children[1] || null);
+      for (const s of ep.sources) { card.appendChild(renderSource(ep, s)); n++; }
+    }
+    out.appendChild(card);
+  }
+
+  if (extras.length) {
+    const card = el('div', 'card');
+    card.appendChild(el('h2', '', 'Other sources'));
+    for (const s of extras) { card.appendChild(renderSource({ title: data.pageTitle || 'video' }, s)); n++; }
+    out.appendChild(card);
+  }
+
+  setStatus(`Found ${n} source${n === 1 ? '' : 's'} on ${data.pageTitle ? '“' + data.pageTitle + '”' : 'the page'}.`);
+}
+
+async function extract() {
+  const url = input.value.trim();
+  if (!url) { setStatus('Paste a page URL first.', true); return; }
+  btn.disabled = true;
+  setStatus('Fetching page and decrypting players… (a few seconds)');
+  out.innerHTML = '';
+  try {
+    const res = await fetch('/api/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    render(data);
+  } catch (e) {
+    setStatus('Error: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+btn.onclick = extract;
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter') extract(); });
+input.focus();
+</script>
+</body>
+</html>
