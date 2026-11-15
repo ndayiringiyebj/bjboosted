@@ -5,9 +5,12 @@ and can preview or download the source. The local app and the hosted API both us
 existing Node.js extractor. In production, a Cloudflare Worker fronts a separately
 hosted Node.js service; Cloudflare Containers, Docker, and WSL are not required.
 
-The extractor recognizes CineBeta/AbyssPlayer links, Dooplay movie server buttons,
-direct media links, and supported iframe embeds. It returns sources exposed by each
-player; hosts that require human verification are not bypassed.
+The extractor recognizes CineBeta/AbyssPlayer links (including QS buttons that use
+`abysscdn.com/?v=<slug>`), Dooplay movie server buttons, direct media links, and
+supported iframe embeds. It returns sources exposed by each player; hosts that
+require human verification are not bypassed.
+Timed-out page, player, and decrypt requests are retried once. Entries that still
+fail are returned with an error instead of being omitted.
 
 ## Run locally
 
@@ -26,6 +29,7 @@ Set these environment variables on the Node service:
 
 - `NODE_ENV=production`
 - `EXTRACTOR_API_TOKEN` = a new random secret of at least 32 characters
+- `EXTRACT_CONCURRENCY` (optional) = simultaneous AbyssPlayer episode decryptions (default `8`, maximum `8`)
 
 The service must have a public HTTPS URL. Keep the token private; the Worker sends it
 when calling the extraction, preview, and download endpoints. The service rejects
@@ -80,27 +84,81 @@ In a second terminal:
 
 Never commit `.dev.vars` or share its secrets.
 
-## API usage
+## Website integration
 
-Send a JSON request from an allowed website:
+For a complete copy-ready form and video-player example, see
+[API_INTEGRATION.md](./API_INTEGRATION.md).
 
-    fetch('https://bjbeta-api.hopeonbj.workers.dev/v1/extract', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: 'https://agasobanuye.cinebeta.net/movies/bad-girls/' })
-    })
+The browser can call the Worker directly from the allowed origin; do not put either
+backend secret in website code. The request body contains the page URL to extract:
 
-Each source includes `previewUrl` and `downloadUrl`; `url` is also set to the preview
-URL for convenience. Preview URLs support byte-range requests. Both links are
-HMAC-signed and expire after 30 minutes; treat them as bearer URLs and avoid sharing
-them outside their intended use. Use the preview URL as a `<video src>` and the
-download URL as a download link.
+```js
+const API_URL = 'https://bjbeta-api.hopeonbj.workers.dev';
+
+async function extractSources(pageUrl) {
+  const response = await fetch(`${API_URL}/v1/extract`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: pageUrl }),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+
+  return [
+    ...(data.episodes || []).flatMap(episode =>
+      (episode.sources || []).map(source => ({
+        ...source,
+        title: episode.title || episode.name || data.pageTitle || 'Video',
+      })),
+    ),
+    ...(data.direct || []).map(source => ({ ...source, title: data.pageTitle || 'Video' })),
+    ...(data.extra || []).map(source => ({ ...source, title: data.pageTitle || 'Video' })),
+  ];
+}
+
+// pageUrl is the supported HTTPS movie or episode page entered by the user.
+const sources = await extractSources(pageUrl);
+const results = document.querySelector('#video-results');
+results.replaceChildren();
+
+for (const source of sources) {
+  const item = document.createElement('section');
+  const title = document.createElement('h3');
+  title.textContent = `${source.title} - ${source.label || 'Source'}`;
+
+  const video = document.createElement('video');
+  video.controls = true;
+  video.preload = 'metadata';
+  video.src = source.previewUrl;
+
+  const download = document.createElement('a');
+  download.href = source.downloadUrl;
+  download.textContent = 'Download';
+
+  item.append(title, video, download);
+  results.append(item);
+}
+```
+
+Add an element such as `<div id="video-results"></div>` to the page. A source also
+has `url`, which is an alias for `previewUrl`. The preview endpoint supports byte
+ranges for seeking. Preview and download links are non-expiring HMAC-signed bearer
+URLs; anyone with a link can use it. Keep the `MEDIA_TOKEN_SECRET` stable to preserve
+existing links, and only publish links where that access is intended. An upstream
+provider may still remove or expire its media URL, so BJBETA cannot guarantee that
+a video source will remain available forever.
+
+The browser origin must exactly match an entry in `ALLOWED_ORIGINS`, and the input
+page must use an HTTPS host listed in `SOURCE_HOSTS`. Never expose
+`EXTRACTOR_API_TOKEN` or `MEDIA_TOKEN_SECRET` in client-side code.
 
 ## API endpoints
 
 - `POST /v1/extract` — extract sources from an allowed HTTPS page URL.
 - `GET /v1/media/<signed-token>` — stream a preview, forwarding Range requests.
-- `GET /v1/media/<signed-token>?download=1` — stream a download with a filename.
+- `GET /v1/media/<signed-token>?download=1` — request a named download. If the
+  extractor's download route fails, the Worker retries the preview stream so
+  downstream downloaders can still save it with their own filename.
 - `GET /health` — Worker health check.
 
 The Worker accepts only HTTPS input URLs on configured source hosts. Update

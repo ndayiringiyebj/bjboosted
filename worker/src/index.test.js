@@ -44,7 +44,38 @@ test('extraction authenticates to the Node service and signs returned media URLs
     const token = new URL(data.direct[0].previewUrl).pathname.split('/').pop();
     assert.equal(data.direct[0].url, data.direct[0].previewUrl);
     assert.equal(data.direct[0].downloadUrl, `${data.direct[0].previewUrl}?download=1`);
-    assert.equal((await readMediaToken(token, secret)).url, 'https://cdn.example/video.mp4');
+    const media = await readMediaToken(token, secret);
+    assert.equal(media.url, 'https://cdn.example/video.mp4');
+    assert.equal(media.exp, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('direct QS Abyss CDN pages are accepted when their host is allow-listed', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamRequest;
+  globalThis.fetch = async request => {
+    upstreamRequest = request;
+    return Response.json({ pageTitle: 'QS', episodes: [], direct: [], extra: [] });
+  };
+
+  try {
+    const request = new Request('https://api.example/v1/extract', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://site.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: 'https://abysscdn.com/?v=vSClMzbBD' }),
+    });
+    const response = await worker.fetch(request, {
+      ...env,
+      SOURCE_HOSTS: 'cinebeta.net,abysscdn.com',
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal((await upstreamRequest.json()).url, 'https://abysscdn.com/?v=vSClMzbBD');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -105,6 +136,43 @@ test('signed download proxy forwards its filename and Node-service authenticatio
     assert.equal(upstreamUrl.searchParams.get('name'), 'Sample - HD.mp4');
     assert.equal(upstreamRequest.headers.get('Authorization'), `Bearer ${serviceToken}`);
     assert.equal(await response.text(), 'download bytes');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('download mode falls back to the preview stream when the Node download route fails', async () => {
+  const token = await createMediaToken({
+    url: 'https://cdn.example/video.mp4',
+    ref: 'https://player.example/embed/1',
+    name: 'Sample - HD.mp4',
+  }, secret, { permanent: true });
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async request => {
+    requests.push(request);
+    if (new URL(request.url).pathname === '/download') {
+      return new Response('download route failed', { status: 404 });
+    }
+    return new Response('video bytes', {
+      status: 206,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 0-10/100',
+      },
+    });
+  };
+
+  try {
+    const request = new Request(`https://api.example/v1/media/${token}?download=1`);
+    const response = await worker.fetch(request, env);
+    const fallbackUrl = new URL(requests[1].url);
+
+    assert.equal(response.status, 206);
+    assert.equal(fallbackUrl.pathname, '/preview');
+    assert.equal(fallbackUrl.searchParams.has('name'), false);
+    assert.equal(requests[1].headers.get('Authorization'), `Bearer ${serviceToken}`);
+    assert.equal(await response.text(), 'video bytes');
   } finally {
     globalThis.fetch = originalFetch;
   }

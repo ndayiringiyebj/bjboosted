@@ -6,8 +6,8 @@
   "workers_dev": true,
   "vars": {
     "ALLOWED_ORIGINS": "https://ingwetvfilms.com",
-    "SOURCE_HOSTS": "cinebeta.net,player.abyssplayer.com,ingwetvfilms.com",
-    "EXTRACTOR_API_URL": "https://replace-with-your-node-service.example"
+    "SOURCE_HOSTS": "cinebeta.net,player.abyssplayer.com,player.abyss.to,abysscdn.com,ingwetvfilms.com",
+    "EXTRACTOR_API_URL": "https://bjbeta.onrender.com"
   },
   "observability": {
     "enabled": true

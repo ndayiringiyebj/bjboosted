@@ -39,7 +39,7 @@ export async function createMediaToken(payload, secret, options = {}) {
   const ttlSeconds = options.ttlSeconds ?? 1800;
   const safePayload = {
     v: 1,
-    exp: Math.floor(now / 1000) + ttlSeconds,
+    exp: options.permanent ? null : Math.floor(now / 1000) + ttlSeconds,
     url: validateHttpUrl(payload.url, 'media URL'),
     ref: payload.ref ? validateHttpUrl(payload.ref, 'referer') : '',
     name: String(payload.name || 'video.mp4').slice(0, 150),
@@ -70,7 +70,10 @@ export async function readMediaToken(token, secret, options = {}) {
   } catch {
     throw new Error('Invalid media token');
   }
-  if (payload.v !== 1 || !Number.isSafeInteger(payload.exp) || payload.exp <= Math.floor((options.now ?? Date.now()) / 1000)) {
+  if (
+    payload.v !== 1
+    || (payload.exp !== null && (!Number.isSafeInteger(payload.exp) || payload.exp <= Math.floor((options.now ?? Date.now()) / 1000)))
+  ) {
     throw new Error('Media link expired');
   }
   payload.url = validateHttpUrl(payload.url, 'media URL');

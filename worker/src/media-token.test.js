@@ -20,6 +20,21 @@ test('media tokens round-trip and retain their proxy metadata', async () => {
   });
 });
 
+test('permanent media tokens remain valid without an expiry', async () => {
+  const token = await createMediaToken({
+    url: 'https://cdn.example/video.mp4',
+    name: 'Movie.mp4',
+  }, secret, { now: 1_000_000, permanent: true });
+
+  assert.deepEqual(await readMediaToken(token, secret, { now: 10_000_000_000 }), {
+    v: 1,
+    exp: null,
+    url: 'https://cdn.example/video.mp4',
+    ref: '',
+    name: 'Movie.mp4',
+  });
+});
+
 test('media tokens reject tampering and expiration', async () => {
   const token = await createMediaToken({
     url: 'https://cdn.example/video.mp4',

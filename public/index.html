@@ -49,7 +49,7 @@
     <input id="url" type="text" placeholder="https://www.cinebeta.net/reba/v/player/play.php?id=cb_…" autocomplete="off" spellcheck="false" />
     <button id="go">Extract</button>
   </div>
-  <p class="hint">Tip: enter a player page, an episode page, or even a direct <code>player.abyssplayer.com/…</code> link.</p>
+  <p class="hint">Tip: enter a player page, an episode page, a direct <code>player.abyssplayer.com/…</code> link, or a QS <code>abysscdn.com/?v=…</code> link.</p>
 
   <div id="status" class="status"></div>
   <div id="out"></div>
@@ -158,6 +158,7 @@ function render(data) {
     if (ep.error && !ep.sources?.length) {
       card.appendChild(el('div', 'err', 'Could not extract: ' + ep.error));
     } else {
+      if (ep.error) card.appendChild(el('div', 'err', 'Some sources may be missing: ' + ep.error));
       const badge = el('span', 'badge', `${ep.sources.length} source${ep.sources.length === 1 ? '' : 's'}`);
       card.insertBefore(badge, card.children[1] || null);
       for (const s of ep.sources) { card.appendChild(renderSource(ep, s)); n++; }

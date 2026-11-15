@@ -1,0 +1,164 @@
+# BJBETA API Integration Guide
+
+For the ingwetvfilms.com developer integrating video extraction into the website.
+
+## What the API does
+
+The website sends a supported movie or episode page URL to BJBETA. The API returns
+the video sources it finds, with a signed URL for previewing and another for
+downloading each source.
+
+- **API base URL:** `https://bjbeta-api.hopeonbj.workers.dev`
+- **Allowed browser origin:** `https://ingwetvfilms.com`
+- **Extraction endpoint:** `POST /v1/extract`
+- **Preview/download URL lifetime:** no expiry
+
+The browser calls the Worker directly. It does not need the Node service URL or any
+backend secrets.
+
+## Request
+
+Send JSON containing the page URL:
+
+```http
+POST https://bjbeta-api.hopeonbj.workers.dev/v1/extract
+Content-Type: application/json
+
+{"url":"https://agasobanuye.cinebeta.net/movies/bad-girls/"}
+```
+
+The URL must be HTTPS and its hostname must be in the Worker’s `SOURCE_HOSTS`
+configuration. Add other approved source domains there before trying to extract
+from them.
+
+## Response fields
+
+The response groups sources into:
+
+- `episodes[].sources` — sources found for an episode or player.
+- `direct` — direct sources found on the submitted page.
+- `extra` — other supported embedded sources.
+
+Each source includes:
+
+| Field | Use |
+| --- | --- |
+| `label` | Quality or source label, such as `720p` or `HD`. |
+| `url` | Alias for `previewUrl`; use `previewUrl` for clarity. |
+| `previewUrl` | Signed URL to use as the video player's `src`. Supports byte ranges for seeking. |
+| `downloadUrl` | Signed URL that streams the source as a download. |
+
+Episode sources may also have `title` or `name` on their parent episode. These URLs
+are signed BJBETA proxy links, not the original media host URLs.
+
+## Browser integration example
+
+Add a simple form and results area to the page:
+
+```html
+<form id="extract-form">
+  <label for="source-page">Movie or episode page URL</label>
+  <input id="source-page" type="url" required>
+  <button type="submit">Find videos</button>
+</form>
+<p id="extract-status" aria-live="polite"></p>
+<div id="video-results"></div>
+```
+
+Then add this JavaScript. It collects episode, direct, and extra sources, previews
+each source in a native video player, and provides a download link:
+
+```js
+const API_BASE = 'https://bjbeta-api.hopeonbj.workers.dev';
+const form = document.querySelector('#extract-form');
+const input = document.querySelector('#source-page');
+const status = document.querySelector('#extract-status');
+const results = document.querySelector('#video-results');
+
+async function extractSources(pageUrl) {
+  const response = await fetch(`${API_BASE}/v1/extract`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: pageUrl }),
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || `Extraction failed (HTTP ${response.status})`);
+  }
+
+  return [
+    ...(data.episodes || []).flatMap(episode =>
+      (episode.sources || []).map(source => ({
+        ...source,
+        title: episode.title || episode.name || data.pageTitle || 'Video',
+      })),
+    ),
+    ...(data.direct || []).map(source => ({
+      ...source,
+      title: data.pageTitle || 'Video',
+    })),
+    ...(data.extra || []).map(source => ({
+      ...source,
+      title: data.pageTitle || 'Video',
+    })),
+  ];
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  results.replaceChildren();
+  status.textContent = 'Finding video sources…';
+
+  try {
+    const sources = await extractSources(input.value.trim());
+    if (!sources.length) {
+      status.textContent = 'No sources were found.';
+      return;
+    }
+
+    for (const source of sources) {
+      const item = document.createElement('section');
+      const heading = document.createElement('h3');
+      heading.textContent = `${source.title} - ${source.label || 'Source'}`;
+
+      const video = document.createElement('video');
+      video.controls = true;
+      video.preload = 'metadata';
+      video.src = source.previewUrl;
+
+      const download = document.createElement('a');
+      download.href = source.downloadUrl;
+      download.textContent = 'Download';
+
+      item.append(heading, video, download);
+      results.append(item);
+    }
+
+    status.textContent = `Found ${sources.length} source(s).`;
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+```
+
+## Important notes
+
+- The page origin must exactly match an entry in `ALLOWED_ORIGINS`. The current
+  setting allows `https://ingwetvfilms.com`; `https://www.ingwetvfilms.com` is a
+  different origin and must be added separately if the site uses it.
+- Preview and download links are permanent bearer URLs: anyone who has one can use
+  it. Store and publish them only where that access is intended. Links remain valid
+  only while the same `MEDIA_TOKEN_SECRET` is configured and the upstream media
+  source still exists and permits access; BJBETA cannot guarantee that a third-party
+  source URL will work forever.
+- A `download=1` request falls back to the preview stream if the extractor's download
+  route returns a non-success status. A downloader that needs a specific saved
+  filename should set its own `Content-Disposition` header when streaming the result.
+- Do not put `EXTRACTOR_API_TOKEN` or `MEDIA_TOKEN_SECRET` in browser code. They are
+  server-side secrets and are not needed for this integration.
+- CORS controls which browser origins can read responses; it is not API
+  authentication. Keep the Worker’s source-host allowlist and rate limits
+  appropriately configured.
+- The API returns errors as JSON, for example `{"error":"URL must be HTTPS and use an allowed source host"}`.
+  Check `response.ok` and show the returned error to the user.

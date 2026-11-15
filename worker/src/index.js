@@ -71,7 +71,7 @@ async function addMediaLinks(data, apiOrigin, secret) {
         url: source.url,
         ref: source.referer || '',
         name: safeFilename(title, source.label),
-      }, secret);
+      }, secret, { permanent: true });
       const previewUrl = new URL(`/v1/media/${token}`, apiOrigin).href;
       source.url = previewUrl;
       source.previewUrl = previewUrl;
@@ -179,18 +179,45 @@ export default {
       }
 
       const download = url.searchParams.get('download') === '1';
+      let downloadStatus = null;
+      let fallbackAttempted = false;
       const query = new URLSearchParams({
         url: media.url,
         ref: media.ref,
         ...(download ? { name: media.name } : {}),
       }).toString();
       try {
-        const upstream = await fetch(createExtractorRequest(
+        let upstream = await fetch(createExtractorRequest(
           request,
           download ? '/download' : '/preview',
           query,
           env,
         ));
+        if (download && upstream.status !== 200 && upstream.status !== 206) {
+          downloadStatus = upstream.status;
+          fallbackAttempted = true;
+          try {
+            await upstream.body?.cancel();
+          } catch {}
+
+          const previewQuery = new URLSearchParams({
+            url: media.url,
+            ref: media.ref,
+          }).toString();
+          upstream = await fetch(createExtractorRequest(
+            request,
+            '/preview',
+            previewQuery,
+            env,
+          ));
+          if (upstream.status !== 200 && upstream.status !== 206) {
+            console.error('BJBETA download fallback failed', {
+              downloadStatus,
+              previewStatus: upstream.status,
+              hasRange: Boolean(request.headers.get('Range')),
+            });
+          }
+        }
         return cors(new Response(upstream.body, {
           status: upstream.status,
           statusText: upstream.statusText,

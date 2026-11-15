@@ -13,6 +13,10 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+const EXTRACT_CONCURRENCY = Math.max(1, Math.min(8, Number.parseInt(process.env.EXTRACT_CONCURRENCY || '8', 10) || 8));
+const DECRYPT_TIMEOUT_MS = 30000;
+const DECRYPT_ATTEMPTS = 2;
+const TIMEOUT_ATTEMPTS = 2;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const CACHE_DIR = path.join(__dirname, 'cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -40,25 +44,57 @@ function requireExtractorToken(req, res, next) {
 /* HTTP helpers                                                        */
 /* ------------------------------------------------------------------ */
 
-async function getText(url, referer, timeoutMs = 20000) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': UA,
-        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        ...(referer ? { Referer: referer } : {}),
-      },
-      redirect: 'follow',
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-    return await res.text();
-  } finally {
-    clearTimeout(t);
+function isTimeoutError(error) {
+  const message = `${error?.name || ''} ${error?.message || ''}`;
+  return error?.name === 'AbortError'
+    || error?.name === 'TimeoutError'
+    || /timeout|timed out|abort(?:ed)?/i.test(message);
+}
+
+async function retryOnTimeout(operation) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= TIMEOUT_ATTEMPTS || !isTimeoutError(error)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
   }
+}
+
+async function mapConcurrent(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  }));
+  return results;
+}
+
+async function getText(url, referer, timeoutMs = 20000) {
+  return retryOnTimeout(async () => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...(referer ? { Referer: referer } : {}),
+        },
+        redirect: 'follow',
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+      return await res.text();
+    } finally {
+      clearTimeout(t);
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -66,23 +102,34 @@ async function getText(url, referer, timeoutMs = 20000) {
 /* ------------------------------------------------------------------ */
 
 let bundles = null;
+let bundlesPromise = null;
 async function getBundles() {
   if (bundles) return bundles;
-  const files = ['core.bundle.js', 'lite.bundle.js'];
-  const out = {};
-  for (const f of files) {
-    const p = path.join(CACHE_DIR, f);
-    if (!fs.existsSync(p) || fs.statSync(p).size < 10000) {
-      const txt = await getText(`https://iamcdn.net/player-v2/${f}`);
-      fs.writeFileSync(p, txt);
-    }
-    out[f] = fs.readFileSync(p, 'utf8');
+  if (!bundlesPromise) {
+    bundlesPromise = (async () => {
+      const files = ['core.bundle.js', 'lite.bundle.js'];
+      const out = {};
+      for (const f of files) {
+        const p = path.join(CACHE_DIR, f);
+        if (!fs.existsSync(p) || fs.statSync(p).size < 10000) {
+          const txt = await getText(`https://iamcdn.net/player-v2/${f}`);
+          fs.writeFileSync(p, txt);
+        }
+        out[f] = fs.readFileSync(p, 'utf8');
+      }
+      bundles = out;
+      return bundles;
+    })();
   }
-  bundles = out;
-  return bundles;
+  try {
+    return await bundlesPromise;
+  } catch (error) {
+    bundlesPromise = null;
+    throw error;
+  }
 }
 
-function decryptAbyss(slug, datasB64, timeoutMs = 15000) {
+function decryptAbyss(slug, datasB64, timeoutMs = DECRYPT_TIMEOUT_MS) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (payload) => { if (!done) { done = true; resolve(payload); } };
@@ -154,7 +201,7 @@ function decryptAbyss(slug, datasB64, timeoutMs = 15000) {
     const abort = setTimeout(() => {
       if (poll) clearInterval(poll);
       try { dom.window.close(); } catch {}
-      finish(latestSources.length ? { sources: latestSources } : { error: 'decrypt timeout' });
+      finish({ sources: latestSources, error: 'decrypt timeout' });
     }, timeoutMs);
 
     getBundles().then(({ 'core.bundle.js': core, 'lite.bundle.js': lite }) => {
@@ -220,9 +267,19 @@ async function extractAbyss(slug) {
   const m = html.match(/const\s+datas\s*=\s*"([^"]+)"/);
   if (!m) return { slug, title, sources: [], error: 'player config not found' };
 
-  const dec = await decryptAbyss(slug, m[1]);
-  const data = { slug, title: title || slug, sources: dec.sources || [], error: dec.error || null };
-  resultCache.set(slug, { at: Date.now(), data });
+  const sources = new Map();
+  let error = null;
+  for (let attempt = 1; attempt <= DECRYPT_ATTEMPTS; attempt++) {
+    const dec = await decryptAbyss(slug, m[1], DECRYPT_TIMEOUT_MS);
+    for (const source of dec.sources || []) {
+      if (source?.url && !sources.has(source.url)) sources.set(source.url, source);
+    }
+    error = dec.error || null;
+    if (!isTimeoutError({ message: error }) || attempt === DECRYPT_ATTEMPTS) break;
+  }
+
+  const data = { slug, title: title || slug, sources: [...sources.values()], error };
+  if (!isTimeoutError({ message: error })) resultCache.set(slug, { at: Date.now(), data });
   return data;
 }
 
@@ -236,20 +293,21 @@ function collectFromHtml(html) {
     const url = tag.match(/data-url="([^"]+)"/i)?.[1];
     if (!url) continue;
     const name = tag.match(/data-name="([^"]*)"/i)?.[1] || '';
-    const s = url.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
+    const s = abyssSlugFromUrl(url);
     if (s) slugs.set(s, name || slugs.get(s) || '');
     else if (/\/\/(.*\.)?cinebeta\./i.test(url)) iframes.add(url);
   }
 
-  // any abyssplayer reference (currentSource, iframes, etc.)
-  for (const match of html.matchAll(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/gi)) {
-    if (!slugs.has(match[1])) slugs.set(match[1], '');
+  // Capture AbyssPlayer links outside buttons too, including QS abysscdn links.
+  for (const match of html.matchAll(/https?:\/\/[^"'\s<>]+/gi)) {
+    const slug = abyssSlugFromUrl(match[0]);
+    if (slug && !slugs.has(slug)) slugs.set(slug, '');
   }
 
   // plain iframes
   for (const match of html.matchAll(/<iframe\b[^>]*\bsrc="([^"]+)"/gi)) {
     const src = match[1];
-    if (/player\.abyssplayer\.com/i.test(src)) continue;
+    if (abyssSlugFromUrl(src)) continue;
     if (/^https?:\/\//i.test(src)) iframes.add(src);
   }
 
@@ -259,6 +317,22 @@ function collectFromHtml(html) {
   }
 
   return { slugs, iframes, direct };
+}
+
+function abyssSlugFromUrl(rawUrl) {
+  try {
+    const url = new URL(String(rawUrl).replace(/&amp;/gi, '&'));
+    const host = url.hostname.toLowerCase();
+    let slug = null;
+    if (host === 'player.abyssplayer.com' || host === 'player.abyss.to') {
+      slug = url.pathname.split('/').filter(Boolean)[0] || null;
+    } else if (host === 'abysscdn.com' || host.endsWith('.abysscdn.com')) {
+      slug = url.searchParams.get('v');
+    }
+    return slug && /^[A-Za-z0-9_-]{4,24}$/.test(slug) ? slug : null;
+  } catch {
+    return null;
+  }
 }
 
 function collectDooplayOptions(html) {
@@ -276,30 +350,32 @@ function collectDooplayOptions(html) {
 }
 
 async function getDooplayEmbed(pageUrl, option) {
-  const page = new URL(pageUrl);
-  const response = await fetch(new URL('/wp-admin/admin-ajax.php', page), {
-    method: 'POST',
-    headers: {
-      'User-Agent': UA,
-      Accept: 'application/json, text/javascript, */*; q=0.01',
-      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      Referer: pageUrl,
-      Origin: page.origin,
-    },
-    body: new URLSearchParams({
-      action: 'doo_player_ajax',
-      post: option.post,
-      nume: option.nume,
-      type: option.type,
-    }),
-    signal: AbortSignal.timeout(20000),
+  return retryOnTimeout(async () => {
+    const page = new URL(pageUrl);
+    const response = await fetch(new URL('/wp-admin/admin-ajax.php', page), {
+      method: 'POST',
+      headers: {
+        'User-Agent': UA,
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Referer: pageUrl,
+        Origin: page.origin,
+      },
+      body: new URLSearchParams({
+        action: 'doo_player_ajax',
+        post: option.post,
+        nume: option.nume,
+        type: option.type,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error(`Player server returned HTTP ${response.status}`);
+    const payload = await response.text();
+    let data;
+    try { data = JSON.parse(payload); } catch { throw new Error('Player server returned an invalid response'); }
+    if (!data?.embed_url || typeof data.embed_url !== 'string') throw new Error('Player server did not return an embed URL');
+    return data.embed_url;
   });
-  if (!response.ok) throw new Error(`Player server returned HTTP ${response.status}`);
-  const payload = await response.text();
-  let data;
-  try { data = JSON.parse(payload); } catch { throw new Error('Player server returned an invalid response'); }
-  if (!data?.embed_url || typeof data.embed_url !== 'string') throw new Error('Player server did not return an embed URL');
-  return data.embed_url;
 }
 
 function extractMediaUrls(text) {
@@ -330,10 +406,11 @@ async function extractPage(pageUrl) {
   const extra = [];
   const iframeNames = new Map();
   const priorityFrames = new Set();
-  for (const [slug, name] of slugs) {
+  const slugEntries = [...slugs.entries()];
+  const extractedEpisodes = await mapConcurrent(slugEntries, EXTRACT_CONCURRENCY, async ([slug, name]) => {
     try {
       const info = await extractAbyss(slug);
-      episodes.push({
+      return {
         name: name || info.title || slug,
         slug,
         title: info.title || slug,
@@ -344,83 +421,104 @@ async function extractPage(pageUrl) {
           referer: `https://player.abyssplayer.com/${slug}`,
         })),
         error: info.error,
-      });
+      };
     } catch (e) {
-      episodes.push({ name: name || slug, slug, title: slug, sources: [], error: e.message });
+      return { name: name || slug, slug, title: slug, sources: [], error: e.message };
     }
-  }
+  });
+  episodes.push(...extractedEpisodes);
 
-  for (const option of dooplayOptions) {
+  const dooplayResults = await mapConcurrent(dooplayOptions, EXTRACT_CONCURRENCY, async option => {
     try {
       const embedUrl = await getDooplayEmbed(pageUrl, option);
       const slug = embedUrl.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
       if (slug) {
         const info = await extractAbyss(slug);
-        episodes.push({
-          name: option.name, slug, title: info.title || option.name,
-          playerUrl: `https://player.abyssplayer.com/${slug}`,
-          sources: info.sources.map(source => ({
-            label: source.label, url: source.url, referer: `https://player.abyssplayer.com/${slug}`,
-          })),
-          error: info.error,
-        });
-        continue;
+        return {
+          episode: {
+            name: option.name, slug, title: info.title || option.name,
+            playerUrl: `https://player.abyssplayer.com/${slug}`,
+            sources: info.sources.map(source => ({
+              label: source.label, url: source.url, referer: `https://player.abyssplayer.com/${slug}`,
+            })),
+            error: info.error,
+          },
+        };
       }
 
       const mediaUrls = extractMediaUrls(embedUrl);
-      if (mediaUrls.length) {
-        for (const url of mediaUrls) extra.push({ label: option.name, url, referer: pageUrl });
-        continue;
-      }
+      if (mediaUrls.length) return {
+        extra: mediaUrls.map(url => ({ label: option.name, url, referer: pageUrl })),
+      };
 
       const frameUrls = extractFrameUrls(embedUrl, pageUrl);
-      if (frameUrls.length) {
-        for (const frame of frameUrls.slice(0, 3)) {
-          iframes.add(frame);
-          iframeNames.set(frame, option.name);
-          priorityFrames.add(frame);
-        }
-      } else {
-        const frame = new URL(embedUrl, pageUrl).href;
-        iframes.add(frame);
-        iframeNames.set(frame, option.name);
-        priorityFrames.add(frame);
-      }
+      const frames = (frameUrls.length ? frameUrls : [new URL(embedUrl, pageUrl).href])
+        .slice(0, 3)
+        .map(frame => ({ frame, name: option.name }));
+      return { frames };
     } catch (e) {
-      episodes.push({ name: option.name, title: option.name, sources: [], error: e.message });
+      return { episode: { name: option.name, title: option.name, sources: [], error: e.message } };
+    }
+  });
+  for (const result of dooplayResults) {
+    if (result.episode) episodes.push(result.episode);
+    if (result.extra) extra.push(...result.extra);
+    for (const { frame, name } of result.frames || []) {
+      iframes.add(frame);
+      iframeNames.set(frame, name);
+      priorityFrames.add(frame);
     }
   }
 
   // one level deep into non-abyss iframes for direct files
   const framesToInspect = [...new Set([...priorityFrames, ...iframes])].slice(0, 6);
-  for (const frame of framesToInspect) {
+  const frameResults = await mapConcurrent(framesToInspect, EXTRACT_CONCURRENCY, async frame => {
     try {
       const fhtml = await getText(frame, pageUrl);
       const mediaUrls = extractMediaUrls(fhtml);
-      for (const url of mediaUrls) {
-        extra.push({ label: iframeNames.get(frame) || 'iframe', url, referer: frame });
-      }
       const s = fhtml.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
       if (s) {
         const info = await extractAbyss(s);
-        episodes.push({
+        return { frame, mediaUrls, episode: {
           name: info.title || s, slug: s, title: info.title || s,
           playerUrl: `https://player.abyssplayer.com/${s}`,
           sources: info.sources.map(x => ({ label: x.label, url: x.url, referer: `https://player.abyssplayer.com/${s}` })),
           error: info.error,
-        });
-      } else if (iframeNames.has(frame) && !mediaUrls.length) {
-        episodes.push({
-          name: iframeNames.get(frame), title: iframeNames.get(frame), playerUrl: frame,
-          sources: [], error: 'Could not resolve a direct video source from this server',
-        });
+        } };
       }
+      if (iframeNames.has(frame) && !mediaUrls.length) {
+        return {
+          frame,
+          mediaUrls,
+          episode: {
+            name: iframeNames.get(frame),
+            title: iframeNames.get(frame),
+            playerUrl: frame,
+            sources: [],
+            error: 'Could not resolve a direct video source from this server',
+          },
+        };
+      }
+      return { frame, mediaUrls };
     } catch (e) {
-      if (iframeNames.has(frame)) episodes.push({
-        name: iframeNames.get(frame), title: iframeNames.get(frame), playerUrl: frame,
-        sources: [], error: e.message,
-      });
+      return {
+        frame,
+        mediaUrls: [],
+        episode: iframeNames.has(frame) || isTimeoutError(e) ? {
+          name: iframeNames.get(frame) || 'iframe source',
+          title: iframeNames.get(frame) || 'iframe source',
+          playerUrl: frame,
+          sources: [],
+          error: e.message,
+        } : null,
+      };
     }
+  });
+  for (const result of frameResults) {
+    for (const url of result.mediaUrls) {
+      extra.push({ label: iframeNames.get(result.frame) || 'iframe', url, referer: result.frame });
+    }
+    if (result.episode) episodes.push(result.episode);
   }
 
   return {
@@ -445,9 +543,14 @@ app.post('/api/extract', requireExtractorToken, async (req, res) => {
 
   try {
     // direct abyssplayer link pasted?
-    const slug = raw.match(/player\.abyssplayer\.com\/([A-Za-z0-9_-]+)/i)?.[1];
+    const slug = abyssSlugFromUrl(target.href);
     if (slug) {
-      const info = await extractAbyss(slug);
+      let info;
+      try {
+        info = await extractAbyss(slug);
+      } catch (e) {
+        info = { slug, title: slug, sources: [], error: e.message };
+      }
       return res.json({
         page: raw, pageTitle: info.title,
         episodes: [{ name: info.title, slug, title: info.title, playerUrl: raw,
