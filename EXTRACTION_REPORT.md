@@ -28,13 +28,15 @@ issue and a separate unsupported-player limitation.
 - Smallville: 19 entries, 19 with sources, 0 extraction errors.
 - The Originals: 10 player entries; 5 QS entries with sources and 5 WS entries
   without sources.
-- `node --check server.mjs` and `git diff --check` passed.
+- `node --check server.mjs`, `git diff --check`, and all 9 Worker tests passed.
+- Production verification through the Worker returned 19 Smallville entries,
+  all 19 with sources and no errors; Episode 07 was present.
 
 ## Deployment and limitations
 
-The label correction is implemented locally but has not been deployed. The
-requested targets are the Render Node service and Cloudflare Worker. The WS
-limitation still needs separate investigation. New sites, player formats,
-expiring links, and upstream changes may require additional support; this fix
-does not guarantee every future extraction will work. DRM and access-control
-bypasses are not supported.
+The label correction was deployed to the Render Node service and Cloudflare
+Worker on 2026-11-25. The code commit is `c4daecf`; the Worker version is
+`c4ce4b2f-75ce-406b-910b-da1ab60fabc5`. The WS limitation still needs separate
+investigation. New sites, player formats, expiring links, and upstream changes
+may require additional support; this fix does not guarantee every future
+extraction will work. DRM and access-control bypasses are not supported.
