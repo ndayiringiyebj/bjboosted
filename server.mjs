@@ -9,6 +9,7 @@ import {
   IDBFactory, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBDatabase,
   IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBVersionChangeEvent,
 } from 'fake-indexeddb';
+import { groupEpisodeParts } from './episode-parts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -527,7 +528,7 @@ async function extractPage(pageUrl) {
   return {
     page: pageUrl,
     pageTitle,
-    episodes,
+    episodes: groupEpisodeParts(episodes),
     direct: [...direct].map(u => ({ label: 'direct', url: u, referer: pageUrl })),
     extra,
   };

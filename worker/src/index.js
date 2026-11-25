@@ -81,7 +81,14 @@ async function addMediaLinks(data, apiOrigin, secret) {
   };
 
   for (const episode of data.episodes || []) {
-    await bindSources(episode.sources, episode.title || episode.name);
+    if (Array.isArray(episode.parts)) {
+      for (const part of episode.parts) {
+        const title = [episode.title || episode.name, part.title || part.name].filter(Boolean).join(' - ');
+        await bindSources(part.sources, title);
+      }
+    } else {
+      await bindSources(episode.sources, episode.title || episode.name);
+    }
   }
   await bindSources(data.direct, data.pageTitle);
   await bindSources(data.extra, data.pageTitle);

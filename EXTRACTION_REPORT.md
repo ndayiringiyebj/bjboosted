@@ -17,6 +17,9 @@ issue and a separate unsupported-player limitation.
 - Some player-reported titles did not match the page's episode labels, making
   episodes appear misnumbered or missing. The extractor now uses the page's
   episode-option label as the displayed title.
+- Episode 09 A and Episode 09 B are now grouped under one Episode 09 parent with
+  separate Part A and Part B source lists. This changes the response from 19
+  top-level entries to 18 episodes without merging the parts' media sources.
 - On The Originals S01 EP 01-05 page, all five QS entries returned two sources
   each. The five WS entries returned no sources.
 - The WS entries failed because their embeds did not expose a recognized direct
@@ -25,18 +28,22 @@ issue and a separate unsupported-player limitation.
 
 ## Validation
 
-- Smallville: 19 entries, 19 with sources, 0 extraction errors.
+- Smallville local verification: 18 top-level episodes; Episode 09 has separate
+  Part A and Part B entries with one source each. Other episodes remain separate.
 - The Originals: 10 player entries; 5 QS entries with sources and 5 WS entries
   without sources.
-- `node --check server.mjs`, `git diff --check`, and all 9 Worker tests passed.
+- Three episode-part tests, all 9 Worker tests, Node syntax checks, and
+  `git diff --check` passed.
 - Production verification through the Worker returned 19 Smallville entries,
-  all 19 with sources and no errors; Episode 07 was present.
+  all 19 with sources and no errors; Episode 07 was present before the new
+  nested-parts change.
 
 ## Deployment and limitations
 
-The label correction was deployed to the Render Node service and Cloudflare
-Worker on 2026-11-25. The code commit is `c4daecf`; the Worker version is
-`c4ce4b2f-75ce-406b-910b-da1ab60fabc5`. The WS limitation still needs separate
-investigation. New sites, player formats, expiring links, and upstream changes
-may require additional support; this fix does not guarantee every future
-extraction will work. DRM and access-control bypasses are not supported.
+The earlier label correction was deployed to the Render Node service and
+Cloudflare Worker on 2026-11-25 (commit `c4daecf`, Worker version
+`c4ce4b2f-75ce-406b-910b-da1ab60fabc5`). The nested-parts update is implemented
+and verified locally but has not been deployed. The WS limitation still needs
+separate investigation. New sites, player formats, expiring links, and upstream
+changes may require additional support; this fix does not guarantee every
+future extraction will work. DRM and access-control bypasses are not supported.

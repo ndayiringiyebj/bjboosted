@@ -35,7 +35,11 @@ from them.
 
 The response groups sources into:
 
-- `episodes[].sources` — sources found for an episode or player.
+- `episodes[]` — source-bearing episode entries, or parent episodes with a
+  `parts[]` array when the page lists split episodes (for example, Episode 09
+  with Part A and Part B).
+- `episodes[].sources` — sources found for a regular episode or player.
+- `episodes[].parts[].sources` — sources found for an individual episode part.
 - `direct` — direct sources found on the submitted page.
 - `extra` — other supported embedded sources.
 
@@ -48,8 +52,8 @@ Each source includes:
 | `previewUrl` | Signed URL to use as the video player's `src`. Supports byte ranges for seeking. |
 | `downloadUrl` | Signed URL that streams the source as a download. |
 
-Episode sources may also have `title` or `name` on their parent episode. These URLs
-are signed BJBETA proxy links, not the original media host URLs.
+Episode and part sources may also have `title` or `name` on their parent. These
+URLs are signed BJBETA proxy links, not the original media host URLs.
 
 ## Browser integration example
 
@@ -89,10 +93,17 @@ async function extractSources(pageUrl) {
 
   return [
     ...(data.episodes || []).flatMap(episode =>
-      (episode.sources || []).map(source => ({
-        ...source,
-        title: episode.title || episode.name || data.pageTitle || 'Video',
-      })),
+      Array.isArray(episode.parts)
+        ? episode.parts.flatMap(part =>
+          (part.sources || []).map(source => ({
+            ...source,
+            title: `${episode.title || episode.name || data.pageTitle || 'Video'} - ${part.title || part.name || 'Part'}`,
+          })),
+        )
+        : (episode.sources || []).map(source => ({
+          ...source,
+          title: episode.title || episode.name || data.pageTitle || 'Video',
+        })),
     ),
     ...(data.direct || []).map(source => ({
       ...source,

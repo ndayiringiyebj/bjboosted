@@ -25,6 +25,8 @@
   .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin:14px 0; }
   .card h2 { margin:0 0 2px; font-size:16px; }
   .card .meta { color:var(--dim); font-size:12.5px; margin-bottom:12px; word-break:break-all; }
+  .episode-part { margin-top:12px; padding:12px; background:var(--panel2); border-radius:10px; }
+  .episode-part h3 { margin:0 0 6px; font-size:14px; }
   .row { display:flex; align-items:center; gap:10px; padding:9px 0; border-top:1px dashed var(--line); flex-wrap:wrap; }
   .ql { min-width:64px; font-weight:700; color:var(--ok); font-size:13px; }
   .url { flex:1; min-width:220px; font:12.5px/1.4 ui-monospace,Consolas,monospace; color:#b9c7d6; word-break:break-all; }
@@ -153,15 +155,41 @@ function render(data) {
     const card = el('div', 'card');
     const h = el('h2', '', ep.title || ep.name || ep.slug);
     card.appendChild(h);
-    card.appendChild(el('div', 'meta', ep.playerUrl || ''));
+    if (ep.playerUrl) card.appendChild(el('div', 'meta', ep.playerUrl));
 
-    if (ep.error && !ep.sources?.length) {
-      card.appendChild(el('div', 'err', 'Could not extract: ' + ep.error));
+    if (Array.isArray(ep.parts)) {
+      for (const part of ep.parts) {
+        const partCard = el('section', 'episode-part');
+        partCard.appendChild(el('h3', '', part.title || part.name || 'Part'));
+        if (part.playerUrl) partCard.appendChild(el('div', 'meta', part.playerUrl));
+
+        const sources = part.sources || [];
+        if (part.error && !sources.length) {
+          partCard.appendChild(el('div', 'err', 'Could not extract: ' + part.error));
+        } else {
+          if (part.error) partCard.appendChild(el('div', 'err', 'Some sources may be missing: ' + part.error));
+          partCard.appendChild(el('span', 'badge', `${sources.length} source${sources.length === 1 ? '' : 's'}`));
+          const sourceEpisode = {
+            ...part,
+            title: `${ep.title || ep.name || 'Episode'} - ${part.title || part.name || 'Part'}`,
+          };
+          for (const source of sources) {
+            partCard.appendChild(renderSource(sourceEpisode, source));
+            n++;
+          }
+        }
+        card.appendChild(partCard);
+      }
     } else {
-      if (ep.error) card.appendChild(el('div', 'err', 'Some sources may be missing: ' + ep.error));
-      const badge = el('span', 'badge', `${ep.sources.length} source${ep.sources.length === 1 ? '' : 's'}`);
-      card.insertBefore(badge, card.children[1] || null);
-      for (const s of ep.sources) { card.appendChild(renderSource(ep, s)); n++; }
+      const sources = ep.sources || [];
+      if (ep.error && !sources.length) {
+        card.appendChild(el('div', 'err', 'Could not extract: ' + ep.error));
+      } else {
+        if (ep.error) card.appendChild(el('div', 'err', 'Some sources may be missing: ' + ep.error));
+        const badge = el('span', 'badge', `${sources.length} source${sources.length === 1 ? '' : 's'}`);
+        card.insertBefore(badge, card.children[1] || null);
+        for (const source of sources) { card.appendChild(renderSource(ep, source)); n++; }
+      }
     }
     out.appendChild(card);
   }

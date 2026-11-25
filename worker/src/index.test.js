@@ -20,7 +20,17 @@ test('extraction authenticates to the Node service and signs returned media URLs
     upstreamRequest = request;
     return Response.json({
       pageTitle: 'Sample',
-      episodes: [],
+      episodes: [{
+        title: 'Episode 09',
+        parts: [{
+          title: 'Part A',
+          sources: [{
+            label: '720p',
+            url: 'https://cdn.example/episode-09-a.mp4',
+            referer: 'https://player.example/episode-09-a',
+          }],
+        }],
+      }],
       direct: [{ label: 'HD', url: 'https://cdn.example/video.mp4' }],
       extra: [],
     });
@@ -41,6 +51,14 @@ test('extraction authenticates to the Node service and signs returned media URLs
     assert.equal(response.status, 200);
     assert.equal(upstreamRequest.url, 'https://extractor.example/api/extract');
     assert.equal(upstreamRequest.headers.get('Authorization'), `Bearer ${serviceToken}`);
+    const part = data.episodes[0].parts[0];
+    const partToken = new URL(part.sources[0].previewUrl).pathname.split('/').pop();
+    const partMedia = await readMediaToken(partToken, secret);
+    assert.equal(part.title, 'Part A');
+    assert.equal(part.sources[0].downloadUrl, `${part.sources[0].previewUrl}?download=1`);
+    assert.equal(partMedia.url, 'https://cdn.example/episode-09-a.mp4');
+    assert.equal(partMedia.ref, 'https://player.example/episode-09-a');
+    assert.equal(partMedia.name, 'Episode 09 - Part A - 720p.mp4');
     const token = new URL(data.direct[0].previewUrl).pathname.split('/').pop();
     assert.equal(data.direct[0].url, data.direct[0].previewUrl);
     assert.equal(data.direct[0].downloadUrl, `${data.direct[0].previewUrl}?download=1`);
