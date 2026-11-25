@@ -34,16 +34,16 @@ issue and a separate unsupported-player limitation.
   without sources.
 - Three episode-part tests, all 9 Worker tests, Node syntax checks, and
   `git diff --check` passed.
-- Production verification through the Worker returned 19 Smallville entries,
-  all 19 with sources and no errors; Episode 07 was present before the new
-  nested-parts change.
+- Production verification through the Worker returned 18 top-level Smallville
+  episodes. Episode 09 contains Part A and Part B, each with a signed preview
+  and download URL; Episodes 08 and 10 remain separate.
 
 ## Deployment and limitations
 
-The earlier label correction was deployed to the Render Node service and
-Cloudflare Worker on 2026-11-25 (commit `c4daecf`, Worker version
-`c4ce4b2f-75ce-406b-910b-da1ab60fabc5`). The nested-parts update is implemented
-and verified locally but has not been deployed. The WS limitation still needs
-separate investigation. New sites, player formats, expiring links, and upstream
-changes may require additional support; this fix does not guarantee every
-future extraction will work. DRM and access-control bypasses are not supported.
+The label correction and nested-parts update were deployed to the Render Node
+service and Cloudflare Worker on 2026-11-25 (latest code commit `1731c11`,
+Worker version `5631fc23-e584-44b2-8a16-97ec0b3b7b1c`). The WS limitation still
+needs separate investigation. New sites, player formats, expiring links, and
+upstream changes may require additional support; this fix does not guarantee
+every future extraction will work. DRM and access-control bypasses are not
+supported.
