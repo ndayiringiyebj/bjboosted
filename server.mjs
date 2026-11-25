@@ -344,7 +344,10 @@ function collectDooplayOptions(html) {
     if (!attrs['data-post'] || !attrs['data-nume'] || !attrs['data-type'] || attrs['data-nume'] === 'trailer') continue;
     const title = tag.match(/<span\b[^>]*class=["'][^"']*\btitle\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1]
       ?.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').trim();
-    options.push({ post: attrs['data-post'], nume: attrs['data-nume'], type: attrs['data-type'], name: title || `Server ${attrs['data-nume']}` });
+    const name = title
+      ? title.replace(/^\s*[•·-]\s*/, '').replace(/^Watch\s+/i, '')
+      : `Server ${attrs['data-nume']}`;
+    options.push({ post: attrs['data-post'], nume: attrs['data-nume'], type: attrs['data-type'], name });
   }
   return options;
 }
@@ -436,7 +439,7 @@ async function extractPage(pageUrl) {
         const info = await extractAbyss(slug);
         return {
           episode: {
-            name: option.name, slug, title: info.title || option.name,
+            name: option.name, slug, title: option.name,
             playerUrl: `https://player.abyssplayer.com/${slug}`,
             sources: info.sources.map(source => ({
               label: source.label, url: source.url, referer: `https://player.abyssplayer.com/${slug}`,
