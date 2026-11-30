@@ -60,7 +60,7 @@ export function extractAgasobanuyeEpisodes(html) {
           const title = `${seasonName} - Episode ${episodeNumber}: ${episodeName}`;
           const playerUrls = [...new Set(
             Object.entries(episode)
-              .filter(([key, value]) => /^server\d+Url$/i.test(key) && typeof value === 'string')
+              .filter(([key, value]) => /^(?:server|part)\d+Url$/i.test(key) && typeof value === 'string')
               .map(([, value]) => value.trim())
               .filter(Boolean),
           )];

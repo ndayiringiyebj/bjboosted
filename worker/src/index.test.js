@@ -149,6 +149,35 @@ test('AgasobanuyeTimes episode sources are signed for preview', async () => {
   }
 });
 
+test('direct root-domain AbyssPlayer links pass the configured source-host gate', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamRequest;
+  globalThis.fetch = async request => {
+    upstreamRequest = request;
+    return Response.json({ pageTitle: 'Episode', episodes: [], direct: [], extra: [] });
+  };
+
+  try {
+    const request = new Request('https://api.example/v1/extract', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://site.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: 'https://abyssplayer.com/example-slug' }),
+    });
+    const response = await worker.fetch(request, {
+      ...env,
+      SOURCE_HOSTS: 'abyssplayer.com',
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal((await upstreamRequest.json()).url, 'https://abyssplayer.com/example-slug');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('signed media proxy forwards Range and Node-service authentication', async () => {
   const token = await createMediaToken({
     url: 'https://cdn.example/video.mp4',

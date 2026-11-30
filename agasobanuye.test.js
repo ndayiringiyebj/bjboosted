@@ -25,6 +25,7 @@ test('extracts season episodes and supported player URLs from the page data', ()
             name: 'Pilot',
             episode_number: 1,
             published: true,
+            part1Url: 'https://abyssplayer.com/player-part',
             server1Url: 'https://player.abyssplayer.com/player-one',
             server2Url: 'https://player.abyssplayer.com/player-two',
             downloadLinks: [{ url: 'https://downloads.example/episode.mp4' }],
@@ -54,6 +55,7 @@ test('extracts season episodes and supported player URLs from the page data', ()
         season: 'Season 1',
         episodeNumber: 1,
         playerUrls: [
+          'https://abyssplayer.com/player-part',
           'https://player.abyssplayer.com/player-one',
           'https://player.abyssplayer.com/player-two',
         ],

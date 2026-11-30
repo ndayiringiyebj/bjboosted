@@ -326,7 +326,7 @@ function abyssSlugFromUrl(rawUrl) {
     const url = new URL(String(rawUrl).replace(/&amp;/gi, '&'));
     const host = url.hostname.toLowerCase();
     let slug = null;
-    if (host === 'player.abyssplayer.com' || host === 'player.abyss.to') {
+    if (host === 'abyssplayer.com' || host === 'player.abyssplayer.com' || host === 'player.abyss.to') {
       slug = url.pathname.split('/').filter(Boolean)[0] || null;
     } else if (host === 'abysscdn.com' || host.endsWith('.abysscdn.com')) {
       slug = url.searchParams.get('v');
@@ -439,7 +439,10 @@ async function extractPage(pageUrl) {
           if (source.url && !sources.has(source.url)) sources.set(source.url, source);
         }
       }
-      const errors = [...new Set(results.map(result => result.error).filter(Boolean))];
+      const errors = [...new Set([
+        ...results.map(result => result.error).filter(Boolean),
+        ...(playerUrls.length ? [] : ['No player URL found for this episode']),
+      ])];
       return {
         ...entry,
         ...(playerUrls[0] ? { playerUrl: playerUrls[0] } : {}),
