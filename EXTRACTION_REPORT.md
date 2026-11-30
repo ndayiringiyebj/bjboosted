@@ -55,6 +55,9 @@ supported.
 - Player entries that use supported AbyssPlayer URLs are passed through the
   existing extraction flow, so their sources use the normal preview controls.
 - Local end-to-end verification on the Side Story of Fox Volant page returned
-  40 episodes with 40 preview sources. Parser and Worker tests passed.
-- This change is local and has not been deployed. Other player types on this
-  site may still need separate support.
+  40 episodes with 40 sources. Parser and Worker tests passed.
+- Deployed to Render with commit `9a92c97` and to the Cloudflare Worker on
+  2026-11-30 (version `d34997f5-a19a-49ef-ba20-7953ad5c26c0`).
+- Production API verification returned 40 episodes, each with a signed preview
+  and download URL. A byte-range preview request returned HTTP 206 with
+  `video/mp4`. Other player types on this site may still need separate support.
