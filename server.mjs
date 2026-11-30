@@ -10,6 +10,7 @@ import {
   IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBVersionChangeEvent,
 } from 'fake-indexeddb';
 import { groupEpisodeParts } from './episode-parts.js';
+import { extractAgasobanuyeEpisodes, isAgasobanuyeWatchTvPage } from './agasobanuye.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -402,6 +403,59 @@ function extractFrameUrls(text, baseUrl) {
 
 async function extractPage(pageUrl) {
   const html = await getText(pageUrl);
+  if (isAgasobanuyeWatchTvPage(pageUrl)) {
+    const catalog = extractAgasobanuyeEpisodes(html);
+    if (!catalog) throw new Error('No episode player data was found on this watch page');
+    const playerTasks = catalog.episodes.flatMap((episode, episodeIndex) =>
+      episode.playerUrls.map(playerUrl => ({ episodeIndex, playerUrl })),
+    );
+    const playerResults = await mapConcurrent(playerTasks, EXTRACT_CONCURRENCY, async task => {
+      const slug = abyssSlugFromUrl(task.playerUrl);
+      if (!slug) {
+        return { ...task, error: 'Unsupported player URL' };
+      }
+      try {
+        const info = await extractAbyss(slug);
+        const referer = `https://player.abyssplayer.com/${slug}`;
+        return {
+          ...task,
+          sources: info.sources.map(source => ({
+            label: source.label,
+            url: source.url,
+            referer,
+          })),
+          error: info.error,
+        };
+      } catch (error) {
+        return { ...task, error: error.message };
+      }
+    });
+    const episodes = catalog.episodes.map((episode, episodeIndex) => {
+      const { playerUrls, ...entry } = episode;
+      const results = playerResults.filter(result => result.episodeIndex === episodeIndex);
+      const sources = new Map();
+      for (const result of results) {
+        for (const source of result.sources || []) {
+          if (source.url && !sources.has(source.url)) sources.set(source.url, source);
+        }
+      }
+      const errors = [...new Set(results.map(result => result.error).filter(Boolean))];
+      return {
+        ...entry,
+        ...(playerUrls[0] ? { playerUrl: playerUrls[0] } : {}),
+        sources: [...sources.values()],
+        ...(errors.length ? { error: errors.join('; ') } : {}),
+      };
+    });
+    return {
+      page: pageUrl,
+      pageTitle: catalog.pageTitle,
+      episodes,
+      direct: [],
+      extra: [],
+    };
+  }
+
   const pageTitle = (html.match(/<title>([^<]*)<\/title>/i)?.[1] || '').trim();
   const { slugs, iframes, direct } = collectFromHtml(html);
   const dooplayOptions = collectDooplayOptions(html);

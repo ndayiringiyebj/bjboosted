@@ -51,7 +51,7 @@
     <input id="url" type="text" placeholder="https://www.cinebeta.net/reba/v/player/play.php?id=cb_…" autocomplete="off" spellcheck="false" />
     <button id="go">Extract</button>
   </div>
-  <p class="hint">Tip: enter a player page, an episode page, a direct <code>player.abyssplayer.com/…</code> link, or a QS <code>abysscdn.com/?v=…</code> link.</p>
+  <p class="hint">Tip: enter a player page, an episode page, a direct <code>player.abyssplayer.com/…</code> link, a QS <code>abysscdn.com/?v=…</code> link, or an AgasobanuyeTimes TV watch page.</p>
 
   <div id="status" class="status"></div>
   <div id="out"></div>
@@ -144,7 +144,6 @@ function render(data) {
   out.innerHTML = '';
   const eps = (data.episodes || []).filter(e => e);
   const extras = [...(data.direct || []), ...(data.extra || [])];
-
   if (!eps.length && !extras.length) {
     setStatus('No video sources found on that page.', true);
     return;

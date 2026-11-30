@@ -99,6 +99,56 @@ test('direct QS Abyss CDN pages are accepted when their host is allow-listed', a
   }
 });
 
+test('AgasobanuyeTimes episode sources are signed for preview', async () => {
+  const originalFetch = globalThis.fetch;
+  const sourceUrl = 'https://cdn.example/episode-1.mp4';
+  const catalog = {
+    pageTitle: 'Sample Series',
+    episodes: [{
+      title: 'Season 1 - Episode 1: Pilot',
+      episodeNumber: 1,
+      sources: [{ label: '720p', url: sourceUrl, referer: 'https://player.example/episode-1' }],
+    }],
+    direct: [],
+    extra: [],
+  };
+  let upstreamRequest;
+  globalThis.fetch = async request => {
+    upstreamRequest = request;
+    return Response.json(catalog);
+  };
+
+  try {
+    const request = new Request('https://api.example/v1/extract', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://site.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        url: 'https://www.agasobanuyetimes.com/watch/tv/side-story-o-ox-volant-6o8jvi',
+      }),
+    });
+    const response = await worker.fetch(request, {
+      ...env,
+      SOURCE_HOSTS: 'agasobanuyetimes.com',
+    });
+    const data = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal((await upstreamRequest.json()).url,
+      'https://www.agasobanuyetimes.com/watch/tv/side-story-o-ox-volant-6o8jvi');
+    assert.equal(data.episodes[0].episodeNumber, 1);
+    assert.equal(data.episodes[0].sources[0].previewUrl, data.episodes[0].sources[0].url);
+    const token = new URL(data.episodes[0].sources[0].previewUrl).pathname.split('/').pop();
+    const media = await readMediaToken(token, secret);
+    assert.equal(media.url, sourceUrl);
+    assert.equal(media.ref, 'https://player.example/episode-1');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('signed media proxy forwards Range and Node-service authentication', async () => {
   const token = await createMediaToken({
     url: 'https://cdn.example/video.mp4',

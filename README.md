@@ -9,6 +9,8 @@ The extractor recognizes CineBeta/AbyssPlayer links (including QS buttons that u
 `abysscdn.com/?v=<slug>`), Dooplay movie server buttons, direct media links, and
 supported iframe embeds. It returns sources exposed by each player; hosts that
 require human verification are not bypassed.
+AgasobanuyeTimes `/watch/tv/<slug>` pages expose their episode and season player
+entries through the same supported-player extraction and preview flow.
 Timed-out page, player, and decrypt requests are retried once. Entries that still
 fail are returned with an error instead of being omitted.
 

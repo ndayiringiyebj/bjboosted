@@ -47,3 +47,14 @@ needs separate investigation. New sites, player formats, expiring links, and
 upstream changes may require additional support; this fix does not guarantee
 every future extraction will work. DRM and access-control bypasses are not
 supported.
+
+## AgasobanuyeTimes TV watch pages (2026-11-30)
+
+- Added support for `/watch/tv/<slug>` pages by reading the published episode
+  and season player entries from the page data.
+- Player entries that use supported AbyssPlayer URLs are passed through the
+  existing extraction flow, so their sources use the normal preview controls.
+- Local end-to-end verification on the Side Story of Fox Volant page returned
+  40 episodes with 40 preview sources. Parser and Worker tests passed.
+- This change is local and has not been deployed. Other player types on this
+  site may still need separate support.
