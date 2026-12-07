@@ -17,7 +17,9 @@ export function extractAgasobanuyeEpisodes(html) {
   const dom = new JSDOM(html);
   try {
     const document = dom.window.document;
-    const pageTitle = document.querySelector('.cinema-watch-title h1')?.textContent.trim() || '';
+    const pageTitle = document.querySelector(
+      '.cinema-watch-title h1, .app-detail-title-row h1',
+    )?.textContent.trim() || '';
     if (!pageTitle) return null;
 
     const seasons = [];

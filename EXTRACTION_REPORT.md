@@ -61,3 +61,13 @@ supported.
 - Production API verification returned 40 episodes, each with a signed preview
   and download URL. A byte-range preview request returned HTTP 206 with
   `video/mp4`. Other player types on this site may still need separate support.
+
+## AgasobanuyeTimes current TV page markup (2026-12-07)
+
+- Fixed title detection for the current `.app-detail-title-row h1` layout.
+- The episode and supported AbyssPlayer URL data remains read from the existing
+  Next.js page payload and uses the existing extraction flow.
+- Live verification of `/watch/tv/red-swan-vsn9fa` returned 10 episodes, each
+  with a player URL; extraction returned 20 sources with no episode errors.
+- Added a regression test using the current page markup. The parser, Worker,
+  episode tests, and `git diff --check` all passed.
