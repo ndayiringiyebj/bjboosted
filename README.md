@@ -74,8 +74,9 @@ each Render service with the same ID as its `ROUTING_SERVICE_ID`. Only HTTPS
 `*.onrender.com` service origins are accepted.
 
 When adding a service, enter its current-month bandwidth usage in GB from Render
-Metrics. The service is enabled only after that baseline is stored. The dashboard
-then counts bytes served by each Node service, with usage updates sent in 16 MB
+Metrics. The Worker verifies the service's `/api/health` response before enabling
+it, and rejects it without saving if it is not pool-ready. The dashboard then counts
+bytes served by each Node service, with usage updates sent in 16 MB
 increments and when a response ends. Each relay request also checks the Worker's
 cutoff authorization, so an old direct Render URL cannot keep starting requests
 after its service reaches the limit. This is still an application-side estimate, not

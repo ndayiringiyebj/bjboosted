@@ -188,11 +188,15 @@ async function poolAdminResponse(request, env) {
   if (isNewService && (!Number.isFinite(body.usedGb) || body.usedGb < 0 || body.usedGb > 20)) {
     return jsonResponse({ error: 'new services require current monthly usage between 0 and 20 GB' }, 400);
   }
+  const baseUrl = new URL(service.baseUrl).origin;
+  if (service.enabled && !await healthyService({ id, base_url: baseUrl }, env)) {
+    return jsonResponse({ error: 'service health check failed; it was not enabled' }, 503);
+  }
   if (isNewService) {
     await saveService(env.ROUTING_DB, {
       id,
       name: service.name.trim(),
-      baseUrl: new URL(service.baseUrl).origin,
+      baseUrl,
       enabled: false,
     });
     await setUsage(env.ROUTING_DB, id, Math.round(body.usedGb * 1_000_000_000));
@@ -200,7 +204,7 @@ async function poolAdminResponse(request, env) {
   await saveService(env.ROUTING_DB, {
     id,
     name: service.name.trim(),
-    baseUrl: new URL(service.baseUrl).origin,
+    baseUrl,
     enabled: service.enabled,
   });
   return jsonResponse({ ok: true });

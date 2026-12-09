@@ -558,26 +558,81 @@ test('new pool services are seeded with Render usage before they are enabled', a
     },
   };
   const adminToken = 'local-test-admin-secret-with-32-characters';
-  const response = await worker.fetch(
-    new Request('https://api.example/admin/api/services/render-new', {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${adminToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        name: 'New service',
-        baseUrl: 'https://new.onrender.com',
-        enabled: true,
-        usedGb: 3.5,
+  const originalFetch = globalThis.fetch;
+  let healthRequest;
+  let healthOptions;
+  globalThis.fetch = async (request, options) => {
+    healthRequest = request;
+    healthOptions = options;
+    return Response.json({ ok: true, poolReady: true });
+  };
+  try {
+    const response = await worker.fetch(
+      new Request('https://api.example/admin/api/services/render-new', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'New service',
+          baseUrl: 'https://new.onrender.com',
+          enabled: true,
+          usedGb: 3.5,
+        }),
       }),
-    }),
-    { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
-  );
+      { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
+    );
 
-  assert.equal(response.status, 200);
-  assert.equal(writes.length, 3);
-  assert.equal(Boolean(writes[0].values[3]), false);
-  assert.equal(writes[1].values[2], 3_500_000_000);
-  assert.equal(writes[2].values[3], 1);
+    assert.equal(response.status, 200);
+    assert.equal(new URL(healthRequest).href, 'https://new.onrender.com/api/health');
+    assert.equal(healthOptions.headers.Authorization, `Bearer ${serviceToken}`);
+    assert.equal(writes.length, 3);
+    assert.equal(Boolean(writes[0].values[3]), false);
+    assert.equal(writes[1].values[2], 3_500_000_000);
+    assert.equal(writes[2].values[3], 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('dashboard rejects an unhealthy new service before writing it to the pool', async () => {
+  let writes = 0;
+  const database = {
+    prepare() {
+      return {
+        bind: () => ({
+          all: async () => ({ results: [] }),
+          run: async () => { writes++; },
+        }),
+      };
+    },
+  };
+  const adminToken = 'local-test-admin-secret-with-32-characters';
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true, poolReady: false });
+  try {
+    const response = await worker.fetch(
+      new Request('https://api.example/admin/api/services/render-new', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'New service',
+          baseUrl: 'https://new.onrender.com',
+          enabled: true,
+          usedGb: 0,
+        }),
+      }),
+      { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
+    );
+
+    assert.equal(response.status, 503);
+    assert.equal(writes, 0);
+    assert.match((await response.json()).error, /health check failed/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
