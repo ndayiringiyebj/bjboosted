@@ -81,3 +81,59 @@ export async function readMediaToken(token, secret, options = {}) {
   payload.name = String(payload.name || 'video.mp4').slice(0, 150);
   return payload;
 }
+
+export async function createRelayTicket(payload, secret, options = {}) {
+  if (
+    typeof payload?.serviceId !== 'string'
+    || !/^[a-zA-Z0-9_-]{2,40}$/.test(payload.serviceId)
+    || typeof payload.mediaToken !== 'string'
+    || payload.mediaToken.length > 4096
+  ) {
+    throw new Error('Invalid relay ticket');
+  }
+  const now = options.now ?? Date.now();
+  const ticketPayload = {
+    v: 1,
+    exp: Math.floor(now / 1000) + (options.ttlSeconds ?? 604800),
+    serviceId: payload.serviceId,
+    mediaToken: payload.mediaToken,
+  };
+  const encodedPayload = encodeBase64Url(textEncoder.encode(JSON.stringify(ticketPayload)));
+  const key = await getSigningKey(secret, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, textEncoder.encode(encodedPayload));
+  return `${encodedPayload}.${encodeBase64Url(new Uint8Array(signature))}`;
+}
+
+export async function readRelayTicket(token, secret, options = {}) {
+  if (typeof token !== 'string') throw new Error('Invalid relay ticket');
+  const [encodedPayload, encodedSignature, ...extra] = token.split('.');
+  if (!encodedPayload || !encodedSignature || extra.length) throw new Error('Invalid relay ticket');
+  const key = await getSigningKey(secret, ['verify']);
+  const valid = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    decodeBase64Url(encodedSignature),
+    textEncoder.encode(encodedPayload),
+  );
+  if (!valid) throw new Error('Invalid relay ticket');
+
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(decodeBase64Url(encodedPayload)));
+  } catch {
+    throw new Error('Invalid relay ticket');
+  }
+  const now = Math.floor((options.now ?? Date.now()) / 1000);
+  if (
+    payload.v !== 1
+    || !Number.isSafeInteger(payload.exp)
+    || payload.exp <= now
+    || typeof payload.serviceId !== 'string'
+    || !/^[a-zA-Z0-9_-]{2,40}$/.test(payload.serviceId)
+    || typeof payload.mediaToken !== 'string'
+    || payload.mediaToken.length > 4096
+  ) {
+    throw new Error('Relay ticket expired or invalid');
+  }
+  return payload;
+}

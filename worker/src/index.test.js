@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from './index.js';
-import { createMediaToken, readMediaToken } from './media-token.js';
+import { createMediaToken, readMediaToken, readRelayTicket } from './media-token.js';
 
 const secret = 'local-test-signing-secret-with-32-characters';
 const serviceToken = 'local-test-service-secret-with-32-characters';
@@ -273,4 +273,311 @@ test('download mode falls back to the preview stream when the Node download rout
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('pool media links redirect to the least-used healthy Render service', async () => {
+  const token = await createMediaToken({
+    url: 'https://cdn.example/video.mp4',
+    ref: 'https://player.example/embed/1',
+    name: 'Sample.mp4',
+  }, secret);
+  const services = [
+    { id: 'render-a', name: 'A', base_url: 'https://a.onrender.com', enabled: 1, used_bytes: 1_000 },
+    { id: 'render-b', name: 'B', base_url: 'https://b.onrender.com', enabled: 1, used_bytes: 2_000 },
+  ];
+  const database = {
+    prepare() {
+      return { bind: () => ({ all: async () => ({ results: services }) }) };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async request => {
+    requests.push(request);
+    return Response.json({ ok: true, poolReady: true });
+  };
+
+  try {
+    const request = new Request(`https://api.example/v1/media/${token}?download=1`, {
+      headers: { Range: 'bytes=0-10' },
+    });
+    const response = await worker.fetch(request, {
+      ...env,
+      EXTRACTOR_API_URL: '',
+      ROUTING_DB: database,
+    });
+
+    assert.equal(response.status, 307);
+    const location = new URL(response.headers.get('Location'));
+    assert.equal(location.origin, 'https://a.onrender.com');
+    assert.equal(location.pathname, `/media-relay/${token}`);
+    assert.equal(location.searchParams.get('download'), '1');
+    const relayTicket = await readRelayTicket(location.searchParams.get('ticket'), secret);
+    assert.equal(relayTicket.serviceId, 'render-a');
+    assert.equal(relayTicket.mediaToken, token);
+    assert.equal(new URL(requests[0]).pathname, '/api/health');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pool extraction fails over from an unhealthy extractor response', async () => {
+  const services = [
+    { id: 'render-a', name: 'A', base_url: 'https://a.onrender.com', enabled: 1, used_bytes: 0 },
+    { id: 'render-b', name: 'B', base_url: 'https://b.onrender.com', enabled: 1, used_bytes: 100 },
+  ];
+  const database = {
+    prepare() {
+      return { bind: () => ({ all: async () => ({ results: services }) }) };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  const extractorHosts = [];
+  globalThis.fetch = async request => {
+    const url = request instanceof Request ? new URL(request.url) : new URL(request);
+    if (url.pathname === '/api/health') return Response.json({ ok: true, poolReady: true });
+    extractorHosts.push(url.host);
+    if (url.host === 'a.onrender.com') return Response.json({ error: 'unavailable' }, { status: 503 });
+    return Response.json({ pageTitle: 'Sample', episodes: [], direct: [], extra: [] });
+  };
+
+  try {
+    const request = new Request('https://api.example/v1/extract', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://site.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: 'https://cinebeta.net/movie/' }),
+    });
+    const response = await worker.fetch(request, {
+      ...env,
+      EXTRACTOR_API_URL: '',
+      ROUTING_DB: database,
+    });
+    const data = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(extractorHosts, ['a.onrender.com', 'b.onrender.com']);
+    assert.equal(data.pageTitle, 'Sample');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pool media links fail closed when all services reach the safe bandwidth cutoff', async () => {
+  const token = await createMediaToken({
+    url: 'https://cdn.example/video.mp4',
+    ref: '',
+    name: 'Sample.mp4',
+  }, secret);
+  const database = {
+    prepare() {
+      return { bind: () => ({
+        all: async () => ({
+          results: [{
+            id: 'render-a',
+            name: 'A',
+            base_url: 'https://a.onrender.com',
+            enabled: 1,
+            used_bytes: 4_500_000_000,
+          }],
+        }),
+      }) };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error('must not health-check over-cutoff services');
+  };
+
+  try {
+    const response = await worker.fetch(
+      new Request(`https://api.example/v1/media/${token}`),
+      { ...env, EXTRACTOR_API_URL: '', ROUTING_DB: database },
+    );
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error, /bandwidth remaining/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('usage reports require the Node service token and persist byte increments', async () => {
+  const writes = [];
+  const database = {
+    prepare(sql) {
+      return {
+        bind(...values) {
+          return {
+            all: async () => ({
+              results: [{
+                id: 'render-a',
+                name: 'A',
+                base_url: 'https://a.onrender.com',
+                enabled: 1,
+                used_bytes: 0,
+              }],
+            }),
+            run: async () => writes.push({ sql, values }),
+          };
+        },
+      };
+    },
+  };
+  const request = new Request('https://api.example/_internal/usage', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${serviceToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ serviceId: 'render-a', bytes: 16_000_000 }),
+  });
+  const response = await worker.fetch(request, { ...env, ROUTING_DB: database });
+
+  assert.equal(response.status, 200);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].values[0], 'render-a');
+  assert.equal(writes[0].values[2], 16_000_000);
+});
+
+test('relay authorization blocks services at the monthly cutoff', async () => {
+  const database = {
+    prepare() {
+      return {
+        bind: () => ({
+          all: async () => ({
+            results: [{
+              id: 'render-a',
+              name: 'A',
+              base_url: 'https://a.onrender.com',
+              enabled: 1,
+              used_bytes: 4_500_000_000,
+            }],
+          }),
+        }),
+      };
+    },
+  };
+  const response = await worker.fetch(new Request('https://api.example/_internal/authorize', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${serviceToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ serviceId: 'render-a' }),
+  }), { ...env, ROUTING_DB: database });
+
+  assert.equal(response.status, 429);
+});
+
+test('routing dashboard requires its own admin token and rejects non-Render hosts', async () => {
+  const database = {
+    prepare() {
+      return { bind: () => ({ all: async () => ({ results: [] }) }) };
+    },
+  };
+  const adminToken = 'local-test-admin-secret-with-32-characters';
+  const unauthorized = await worker.fetch(
+    new Request('https://api.example/admin/api/services'),
+    { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
+  );
+  assert.equal(unauthorized.status, 401);
+
+  const invalidService = await worker.fetch(
+    new Request('https://api.example/admin/api/services/evil', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'External host',
+        baseUrl: 'https://evil.example',
+        enabled: true,
+      }),
+    }),
+    { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
+  );
+  assert.equal(invalidService.status, 400);
+});
+
+test('dashboard can seed a service with its existing monthly Render bandwidth usage', async () => {
+  const writes = [];
+  const database = {
+    prepare(sql) {
+      return {
+        bind(...values) {
+          return {
+            all: async () => ({
+              results: [{
+                id: 'render-a',
+                name: 'A',
+                base_url: 'https://a.onrender.com',
+                enabled: 1,
+                used_bytes: 0,
+              }],
+            }),
+            run: async () => writes.push({ sql, values }),
+          };
+        },
+      };
+    },
+  };
+  const adminToken = 'local-test-admin-secret-with-32-characters';
+  const response = await worker.fetch(
+    new Request('https://api.example/admin/api/services/render-a/usage', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ usedGb: 3.5 }),
+    }),
+    { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].values[0], 'render-a');
+  assert.equal(writes[0].values[2], 3_500_000_000);
+});
+
+test('new pool services are seeded with Render usage before they are enabled', async () => {
+  const writes = [];
+  const database = {
+    prepare(sql) {
+      return {
+        bind(...values) {
+          return {
+            all: async () => ({ results: [] }),
+            run: async () => writes.push({ sql, values }),
+          };
+        },
+      };
+    },
+  };
+  const adminToken = 'local-test-admin-secret-with-32-characters';
+  const response = await worker.fetch(
+    new Request('https://api.example/admin/api/services/render-new', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'New service',
+        baseUrl: 'https://new.onrender.com',
+        enabled: true,
+        usedGb: 3.5,
+      }),
+    }),
+    { ...env, ROUTING_DB: database, ROUTING_ADMIN_TOKEN: adminToken },
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(writes.length, 3);
+  assert.equal(Boolean(writes[0].values[3]), false);
+  assert.equal(writes[1].values[2], 3_500_000_000);
+  assert.equal(writes[2].values[3], 1);
 });

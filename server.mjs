@@ -2,7 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { timingSafeEqual, webcrypto } from 'crypto';
 import {
@@ -11,6 +11,7 @@ import {
 } from 'fake-indexeddb';
 import { groupEpisodeParts } from './episode-parts.js';
 import { extractAgasobanuyeEpisodes, isAgasobanuyeWatchTvPage } from './agasobanuye.js';
+import { readMediaToken, readRelayTicket } from './worker/src/media-token.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -20,10 +21,13 @@ const DECRYPT_TIMEOUT_MS = 30000;
 const DECRYPT_ATTEMPTS = 2;
 const TIMEOUT_ATTEMPTS = 2;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-const CACHE_DIR = path.join(__dirname, 'cache');
+const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, 'cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
 const EXTRACTOR_API_TOKEN = process.env.EXTRACTOR_API_TOKEN || '';
+const MEDIA_TOKEN_SECRET = process.env.MEDIA_TOKEN_SECRET || '';
+const ROUTING_SERVICE_ID = process.env.ROUTING_SERVICE_ID || '';
+const ROUTING_USAGE_URL = process.env.ROUTING_USAGE_URL || '';
 if (process.env.NODE_ENV === 'production' && EXTRACTOR_API_TOKEN.length < 32) {
   throw new Error('EXTRACTOR_API_TOKEN must be at least 32 characters in production');
 }
@@ -629,6 +633,186 @@ function safeName(name) {
   return String(name || 'video.mp4').replace(/[\\/:*?"<>|\r\n]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150);
 }
 
+function isPoolRelayReady() {
+  if (
+    !/^[a-zA-Z0-9_-]{2,40}$/.test(ROUTING_SERVICE_ID)
+    || EXTRACTOR_API_TOKEN.length < 32
+    || MEDIA_TOKEN_SECRET.length < 32
+  ) return false;
+  try {
+    const url = new URL(ROUTING_USAGE_URL);
+    const localHttp = url.protocol === 'http:'
+      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    return (url.protocol === 'https:' || localHttp)
+      && !url.username
+      && !url.password
+      && url.pathname === '/_internal/usage'
+      && !url.search
+      && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+function addRelayCors(req, res) {
+  const origin = req.get('origin');
+  const allowed = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(value => value.trim())
+    .filter(Boolean);
+  if (origin && allowed.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range, Content-Disposition');
+    res.setHeader('Vary', 'Origin');
+  }
+}
+
+async function reportRelayUsage(bytes) {
+  if (!bytes || !ROUTING_SERVICE_ID || !ROUTING_USAGE_URL || !EXTRACTOR_API_TOKEN) return;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await fetch(ROUTING_USAGE_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${EXTRACTOR_API_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ serviceId: ROUTING_SERVICE_ID, bytes }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (response.ok) return;
+      console.error('Render pool usage report rejected:', response.status, ROUTING_SERVICE_ID);
+    } catch (error) {
+      console.error('Render pool usage report failed:', error.message, ROUTING_SERVICE_ID);
+    }
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 200));
+  }
+}
+
+async function authorizeRelayRequest() {
+  const authorizationUrl = new URL(ROUTING_USAGE_URL);
+  authorizationUrl.pathname = '/_internal/authorize';
+  const response = await fetch(authorizationUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${EXTRACTOR_API_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ serviceId: ROUTING_SERVICE_ID }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) return false;
+  const result = await response.json();
+  return result.allowed === true;
+}
+
+app.all('/media-relay/:token', async (req, res) => {
+  addRelayCors(req, res);
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  if (!['GET', 'HEAD'].includes(req.method)) return res.status(405).send('method not allowed');
+  if (!isPoolRelayReady()) {
+    return res.status(503).send('Render pool reporting is not configured');
+  }
+
+  let ticket;
+  try {
+    ticket = await readRelayTicket(req.query.ticket, MEDIA_TOKEN_SECRET);
+  } catch (error) {
+    return res.status(403).send(error.message);
+  }
+  if (ticket.serviceId !== ROUTING_SERVICE_ID || ticket.mediaToken !== req.params.token) {
+    return res.status(403).send('relay ticket does not match this service or media link');
+  }
+  try {
+    if (!await authorizeRelayRequest()) {
+      return res.status(429).send('Render service has reached its monthly bandwidth cutoff');
+    }
+  } catch (error) {
+    console.error('Render pool authorization check failed:', error.message);
+    return res.status(503).send('Render pool authorization is unavailable');
+  }
+
+  let media;
+  try {
+    media = await readMediaToken(req.params.token, MEDIA_TOKEN_SECRET);
+  } catch (error) {
+    const status = error.message === 'Media link expired' ? 410 : 403;
+    return res.status(status).send(error.message);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const upstream = await fetch(media.url, {
+      method: req.method,
+      headers: {
+        'User-Agent': UA,
+        Accept: req.get('accept') || '*/*',
+        ...(media.ref ? { Referer: media.ref } : {}),
+        ...(req.get('range') ? { Range: req.get('range') } : {}),
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!upstream.ok) return res.status(502).send(`upstream ${upstream.status}`);
+
+    for (const header of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      const value = upstream.headers.get(header);
+      if (value) res.setHeader(header, value);
+    }
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName(media.name)}"`);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(upstream.status);
+    if (req.method === 'HEAD') return res.end();
+    if (!upstream.body) return res.status(502).send('upstream response had no body');
+
+    let unreportedBytes = 0;
+    let reported = false;
+    let reportQueue = Promise.resolve();
+    const queueUsageReport = amount => {
+      if (!amount) return;
+      reportQueue = reportQueue.then(() => reportRelayUsage(amount));
+    };
+    const reportOnce = () => {
+      if (reported) return;
+      reported = true;
+      queueUsageReport(unreportedBytes);
+    };
+    const meter = new Transform({
+      transform(chunk, _encoding, callback) {
+        unreportedBytes += chunk.length;
+        if (unreportedBytes >= 16_000_000) {
+          queueUsageReport(unreportedBytes);
+          unreportedBytes = 0;
+        }
+        callback(null, chunk);
+      },
+    });
+    res.once('finish', reportOnce);
+    res.once('close', reportOnce);
+    const stream = Readable.fromWeb(upstream.body);
+    stream.on('error', error => {
+      if (!res.headersSent) res.status(502).send(`media stream failed: ${error.message}`);
+      else res.destroy(error);
+    });
+    stream.pipe(meter).pipe(res);
+  } catch (error) {
+    clearTimeout(timeout);
+    if (controller.signal.aborted && res.destroyed) return;
+    if (!res.headersSent) res.status(502).send(`media relay failed: ${error.message}`);
+    else res.destroy(error);
+  }
+});
+
 app.get('/preview', requireExtractorToken, async (req, res) => {
   const url = String(req.query.url || '');
   const referer = String(req.query.ref || '');
@@ -723,7 +907,11 @@ app.get('/download', requireExtractorToken, async (req, res) => {
   }
 });
 
-app.get('/api/health', (_req, res) => res.json({ ok: true, port: PORT }));
+app.get('/api/health', (_req, res) => res.json({
+  ok: true,
+  port: PORT,
+  poolReady: isPoolRelayReady(),
+}));
 
 app.listen(PORT, HOST, () => {
   console.log(`BJBETA extractor running: http://localhost:${PORT}`);

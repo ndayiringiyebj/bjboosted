@@ -37,12 +37,62 @@ The service must have a public HTTPS URL. Keep the token private; the Worker sen
 when calling the extraction, preview, and download endpoints. The service rejects
 those requests unless they carry the matching token.
 
+## Configure the approved Render service pool
+
+### Preserve existing BJBETA links
+
+The public Worker hostname and `/v1/extract` and `/v1/media/<token>` paths stay
+unchanged. Existing signed media links remain valid only while the same
+`MEDIA_TOKEN_SECRET` is kept on the Worker and every Render service. Do not rotate
+that secret or remove the current Render service during rollout. While the D1 pool
+has no service records, the Worker continues using its existing
+`EXTRACTOR_API_URL` fallback. Keep the current service available until pool
+extraction, preview, byte-range seeking, and downloads have all been verified.
+
+The Worker can route extraction and video playback across Render services registered
+in its D1 database (up to four approved Render accounts). It chooses the healthy
+service with the lowest measured relay usage and stops assigning new media links to
+that service at 4.5 GB for the current UTC month. The video response is redirected
+to Render so the Worker does not relay the video bytes.
+
+Deploy the same Node service to each Render account. Use the same
+`EXTRACTOR_API_TOKEN` and `MEDIA_TOKEN_SECRET` on every pool member. Set these
+additional variables on each member:
+
+- `ROUTING_SERVICE_ID` = a unique ID, such as `render-main`
+- `ROUTING_USAGE_URL` = `https://bjbeta-api.hopeonbj.workers.dev/_internal/usage`
+- `ALLOWED_ORIGINS` = the website origin, such as `https://ingwetvfilms.com`
+
+The service's `/api/health` response reports `poolReady: true` only when these
+settings are valid. In the Worker environment, set `ROUTING_ADMIN_TOKEN` to a
+separate random secret of at least 32 characters. From `worker`, apply the D1 schema:
+
+    npm run db:migrate:remote
+
+Open `https://bjbeta-api.hopeonbj.workers.dev/admin`, enter the admin token, and add
+each Render service with the same ID as its `ROUTING_SERVICE_ID`. Only HTTPS
+`*.onrender.com` service origins are accepted.
+
+When adding a service, enter its current-month bandwidth usage in GB from Render
+Metrics. The service is enabled only after that baseline is stored. The dashboard
+then counts bytes served by each Node service, with usage updates sent in 16 MB
+increments and when a response ends. Each relay request also checks the Worker's
+cutoff authorization, so an old direct Render URL cannot keep starting requests
+after its service reaches the limit. This is still an application-side estimate, not
+Render's billing meter; active streams, concurrent traffic, and delayed reports can
+exceed the cutoff. Keep watching Render's own workspace bandwidth graph and leave
+more headroom if needed.
+Cloudflare D1's Free plan has daily read/write limits; the pool stores only one usage
+row per service per month, but each usage report writes an update.
+The dashboard's usage month rolls over at UTC calendar-month boundaries; if Render's
+workspace quota resets on a different schedule, adjust the baseline to match Render
+Metrics at its reset.
+
 ## Deploy the Cloudflare Worker API
 
-Set `EXTRACTOR_API_URL` in `worker/wrangler.jsonc` to the Node service's HTTPS origin
-(for example, `https://your-service.onrender.com`). Do not include an endpoint path.
-Set `ALLOWED_ORIGINS` to the website that will call the API and `SOURCE_HOSTS` to the
-approved source-page domains.
+Keep `EXTRACTOR_API_URL` in `worker/wrangler.jsonc` as a fallback origin until the
+Render pool is populated. Set `ALLOWED_ORIGINS` to the website that will call the API
+and `SOURCE_HOSTS` to the approved source-page domains.
 
 From a terminal in `worker`:
 
@@ -58,6 +108,7 @@ the Node service; generate a separate value for `MEDIA_TOKEN_SECRET`:
 
     npx wrangler secret put EXTRACTOR_API_TOKEN
     npx wrangler secret put MEDIA_TOKEN_SECRET
+    npx wrangler secret put ROUTING_ADMIN_TOKEN
 
 Generate a secret with:
 

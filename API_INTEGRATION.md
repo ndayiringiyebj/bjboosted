@@ -50,10 +50,12 @@ Each source includes:
 | `label` | Quality or source label, such as `720p` or `HD`. |
 | `url` | Alias for `previewUrl`; use `previewUrl` for clarity. |
 | `previewUrl` | Signed URL to use as the video player's `src`. Supports byte ranges for seeking. |
-| `downloadUrl` | Signed URL that streams the source as a download. |
+| `downloadUrl` | Signed URL that serves the source as a download. |
 
 Episode and part sources may also have `title` or `name` on their parent. These
-URLs are signed BJBETA proxy links, not the original media host URLs.
+URLs are signed BJBETA links, not the original media host URLs. In Render-pool mode,
+the Worker redirects the browser to the selected Render service, which streams the
+video bytes and reports usage back to the Worker.
 
 ## Browser integration example
 

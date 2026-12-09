@@ -9,6 +9,13 @@
     "SOURCE_HOSTS": "cinebeta.net,abyssplayer.com,player.abyssplayer.com,player.abyss.to,abysscdn.com,ingwetvfilms.com,agasobanuyetimes.com",
     "EXTRACTOR_API_URL": "https://bjbeta.onrender.com"
   },
+  "d1_databases": [
+    {
+      "binding": "ROUTING_DB",
+      "database_name": "bjbeta-render-pool",
+      "database_id": "61c86d21-9627-4fd2-b807-c29ab1019a1a"
+    }
+  ],
   "observability": {
     "enabled": true
   }
