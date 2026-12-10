@@ -162,9 +162,9 @@ form.addEventListener('submit', async event => {
   different origin and must be added separately if the site uses it.
 - Preview and download links are permanent bearer URLs: anyone who has one can use
   it. Store and publish them only where that access is intended. Links remain valid
-  only while the same `MEDIA_TOKEN_SECRET` is configured and the upstream media
-  source still exists and permits access; BJBETA cannot guarantee that a third-party
-  source URL will work forever.
+  only while the same `MEDIA_TOKEN_SECRET` remains configured on the Worker and the
+  upstream media source still exists and permits access; BJBETA cannot guarantee
+  that a third-party source URL will work forever.
 - A `download=1` request falls back to the preview stream if the extractor's download
   route returns a non-success status. A downloader that needs a specific saved
   filename should set its own `Content-Disposition` header when streaming the result.
