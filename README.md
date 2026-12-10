@@ -64,7 +64,9 @@ additional variables on each member:
 - `ALLOWED_ORIGINS` = the website origin, such as `https://ingwetvfilms.com`
 
 The service's `/api/health` response reports `poolReady: true` only when these
-settings are valid. In the Worker environment, set `ROUTING_ADMIN_TOKEN` to a
+settings are valid. Its `poolChecks` object identifies invalid service ID, token
+length, or usage URL settings without returning secret values. In the Worker
+environment, set `ROUTING_ADMIN_TOKEN` to a
 separate random secret of at least 32 characters. From `worker`, apply the D1 schema:
 
     npm run db:migrate:remote

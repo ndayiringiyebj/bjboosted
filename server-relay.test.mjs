@@ -107,6 +107,14 @@ test('Render relay requires a service ticket, checks quota, and reports streamed
     const baseUrl = `http://127.0.0.1:${nodePort}`;
     const health = await waitForHealth(`${baseUrl}/api/health`, child);
     assert.equal(health.poolReady, true, childError);
+    assert.deepEqual(health.poolChecks, {
+      serviceIdValid: true,
+      extractorTokenLengthValid: true,
+      mediaSecretLengthValid: true,
+      usageUrlValid: true,
+    });
+    assert.equal(JSON.stringify(health).includes(extractorToken), false);
+    assert.equal(JSON.stringify(health).includes(mediaSecret), false);
 
     const missingTicket = await fetch(`${baseUrl}/media-relay/${mediaToken}`);
     assert.equal(missingTicket.status, 403);
@@ -141,4 +149,46 @@ test('Render relay requires a service ticket, checks quota, and reports streamed
     }
     throw error;
   }
+});
+
+test('health endpoint identifies invalid pool settings without exposing secrets', {
+  timeout: 15_000,
+}, async t => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'bjbeta-health-test-'));
+  const portProbe = createServer();
+  const port = await listen(portProbe);
+  await close(portProbe);
+  const child = spawn(process.execPath, ['server.mjs'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      CACHE_DIR: cacheDir,
+      EXTRACTOR_API_TOKEN: extractorToken,
+      MEDIA_TOKEN_SECRET: mediaSecret,
+      ROUTING_SERVICE_ID: 'invalid id',
+      ROUTING_USAGE_URL: 'https://bjbeta-api.hopeonbj.workers.dev/_internal/usage',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await once(child, 'exit');
+    }
+    await rm(cacheDir, { recursive: true, force: true });
+  });
+
+  const health = await waitForHealth(`http://127.0.0.1:${port}/api/health`, child);
+  assert.equal(health.poolReady, false);
+  assert.deepEqual(health.poolChecks, {
+    serviceIdValid: false,
+    extractorTokenLengthValid: true,
+    mediaSecretLengthValid: true,
+    usageUrlValid: true,
+  });
+  assert.equal(JSON.stringify(health).includes(extractorToken), false);
+  assert.equal(JSON.stringify(health).includes(mediaSecret), false);
 });

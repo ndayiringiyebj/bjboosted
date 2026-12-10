@@ -633,25 +633,32 @@ function safeName(name) {
   return String(name || 'video.mp4').replace(/[\\/:*?"<>|\r\n]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150);
 }
 
-function isPoolRelayReady() {
-  if (
-    !/^[a-zA-Z0-9_-]{2,40}$/.test(ROUTING_SERVICE_ID)
-    || EXTRACTOR_API_TOKEN.length < 32
-    || MEDIA_TOKEN_SECRET.length < 32
-  ) return false;
+function getPoolRelayChecks() {
+  let usageUrlValid = false;
   try {
     const url = new URL(ROUTING_USAGE_URL);
     const localHttp = url.protocol === 'http:'
       && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-    return (url.protocol === 'https:' || localHttp)
+    usageUrlValid = (url.protocol === 'https:' || localHttp)
       && !url.username
       && !url.password
       && url.pathname === '/_internal/usage'
       && !url.search
       && !url.hash;
-  } catch {
-    return false;
-  }
+  } catch {}
+  return {
+    serviceIdValid: /^[a-zA-Z0-9_-]{2,40}$/.test(ROUTING_SERVICE_ID),
+    extractorTokenLengthValid: EXTRACTOR_API_TOKEN.length >= 32,
+    mediaSecretLengthValid: MEDIA_TOKEN_SECRET.length >= 32,
+    usageUrlValid,
+  };
+}
+
+function isPoolRelayReady(checks = getPoolRelayChecks()) {
+  return checks.serviceIdValid
+    && checks.extractorTokenLengthValid
+    && checks.mediaSecretLengthValid
+    && checks.usageUrlValid;
 }
 
 function addRelayCors(req, res) {
@@ -907,11 +914,15 @@ app.get('/download', requireExtractorToken, async (req, res) => {
   }
 });
 
-app.get('/api/health', (_req, res) => res.json({
-  ok: true,
-  port: PORT,
-  poolReady: isPoolRelayReady(),
-}));
+app.get('/api/health', (_req, res) => {
+  const poolChecks = getPoolRelayChecks();
+  res.json({
+    ok: true,
+    port: PORT,
+    poolReady: isPoolRelayReady(poolChecks),
+    poolChecks,
+  });
+});
 
 app.listen(PORT, HOST, () => {
   console.log(`BJBETA extractor running: http://localhost:${PORT}`);
