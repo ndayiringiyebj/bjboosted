@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from './index.js';
-import { createMediaToken, readMediaToken, readRelayTicket } from './media-token.js';
+import {
+  createMediaToken,
+  createRelayTicket,
+  readMediaToken,
+  readRelayTicket,
+} from './media-token.js';
 
 const secret = 'local-test-signing-secret-with-32-characters';
 const serviceToken = 'local-test-service-secret-with-32-characters';
@@ -441,7 +446,61 @@ test('usage reports require the Node service token and persist byte increments',
   assert.equal(writes[0].values[2], 16_000_000);
 });
 
+test('relay authorization verifies tickets and returns signed media payloads', async () => {
+  const media = {
+    url: 'https://video.example/clip.mp4',
+    ref: 'https://player.example/embed/1',
+    name: 'clip.mp4',
+  };
+  const mediaToken = await createMediaToken(media, secret);
+  const ticket = await createRelayTicket({ serviceId: 'render-a', mediaToken }, secret);
+  const database = {
+    prepare() {
+      return {
+        bind: () => ({
+          all: async () => ({
+            results: [{
+              id: 'render-a',
+              name: 'A',
+              base_url: 'https://a.onrender.com',
+              enabled: 1,
+              used_bytes: 0,
+            }],
+          }),
+        }),
+      };
+    },
+  };
+  const response = await worker.fetch(new Request('https://api.example/_internal/authorize', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${serviceToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ serviceId: 'render-a', ticket, mediaToken }),
+  }), { ...env, ROUTING_DB: database });
+
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.allowed, true);
+  assert.equal(result.media.url, media.url);
+  assert.equal(result.media.ref, media.ref);
+  assert.equal(result.media.name, media.name);
+
+  const invalidTicket = await worker.fetch(new Request('https://api.example/_internal/authorize', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${serviceToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ serviceId: 'render-a', ticket: 'invalid', mediaToken }),
+  }), { ...env, ROUTING_DB: database });
+  assert.equal(invalidTicket.status, 403);
+});
+
 test('relay authorization blocks services at the monthly cutoff', async () => {
+  const mediaToken = await createMediaToken({ url: 'https://video.example/clip.mp4' }, secret);
+  const ticket = await createRelayTicket({ serviceId: 'render-a', mediaToken }, secret);
   const database = {
     prepare() {
       return {
@@ -465,7 +524,7 @@ test('relay authorization blocks services at the monthly cutoff', async () => {
       Authorization: `Bearer ${serviceToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ serviceId: 'render-a' }),
+    body: JSON.stringify({ serviceId: 'render-a', ticket, mediaToken }),
   }), { ...env, ROUTING_DB: database });
 
   assert.equal(response.status, 429);

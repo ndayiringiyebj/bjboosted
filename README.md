@@ -43,8 +43,9 @@ those requests unless they carry the matching token.
 
 The public Worker hostname and `/v1/extract` and `/v1/media/<token>` paths stay
 unchanged. Existing signed media links remain valid only while the same
-`MEDIA_TOKEN_SECRET` is kept on the Worker and every Render service. Do not rotate
-that secret or remove the current Render service during rollout. While the D1 pool
+`MEDIA_TOKEN_SECRET` is kept on the Worker. Render services ask the Worker to
+validate relay tickets and signed media links; they do not need that secret. Do not
+rotate the secret or remove the current Render service during rollout. While the D1 pool
 has no service records, the Worker continues using its existing
 `EXTRACTOR_API_URL` fallback. Keep the current service available until pool
 extraction, preview, byte-range seeking, and downloads have all been verified.
@@ -56,16 +57,16 @@ that service at 4.5 GB for the current UTC month. The video response is redirect
 to Render so the Worker does not relay the video bytes.
 
 Deploy the same Node service to each Render account. Use the same
-`EXTRACTOR_API_TOKEN` and `MEDIA_TOKEN_SECRET` on every pool member. Set these
-additional variables on each member:
+`EXTRACTOR_API_TOKEN` on every pool member. Keep `MEDIA_TOKEN_SECRET` only in the
+Worker environment. Set these additional variables on each Render member:
 
 - `ROUTING_SERVICE_ID` = a unique ID, such as `render-main`
 - `ROUTING_USAGE_URL` = `https://bjbeta-api.hopeonbj.workers.dev/_internal/usage`
 - `ALLOWED_ORIGINS` = the website origin, such as `https://ingwetvfilms.com`
 
 The service's `/api/health` response reports `poolReady: true` only when these
-settings are valid. Its `poolChecks` object identifies invalid service ID, token
-length, or usage URL settings without returning secret values. In the Worker
+settings are valid. Its `poolChecks` object identifies invalid service ID,
+extractor-token length, or usage URL settings without returning secret values. In the Worker
 environment, set `ROUTING_ADMIN_TOKEN` to a
 separate random secret of at least 32 characters. From `worker`, apply the D1 schema:
 
@@ -125,7 +126,7 @@ The host name should be updated in any site code that calls the API.
 
 Copy `worker/.dev.vars.example` to `worker/.dev.vars`. Set a real local
 `EXTRACTOR_API_TOKEN` in both `.dev.vars` and the Node process environment, plus a
-separate `MEDIA_TOKEN_SECRET`. The example points the Worker at
+local `MEDIA_TOKEN_SECRET` in `.dev.vars`. The example points the Worker at
 `http://127.0.0.1:8787`, which is permitted for local development only.
 
 In one terminal, start the Node app with its token set:

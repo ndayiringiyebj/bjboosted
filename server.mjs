@@ -11,8 +11,6 @@ import {
 } from 'fake-indexeddb';
 import { groupEpisodeParts } from './episode-parts.js';
 import { extractAgasobanuyeEpisodes, isAgasobanuyeWatchTvPage } from './agasobanuye.js';
-import { readMediaToken, readRelayTicket } from './worker/src/media-token.js';
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
@@ -25,7 +23,6 @@ const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, 'cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
 const EXTRACTOR_API_TOKEN = process.env.EXTRACTOR_API_TOKEN || '';
-const MEDIA_TOKEN_SECRET = process.env.MEDIA_TOKEN_SECRET || '';
 const ROUTING_SERVICE_ID = process.env.ROUTING_SERVICE_ID || '';
 const ROUTING_USAGE_URL = process.env.ROUTING_USAGE_URL || '';
 if (process.env.NODE_ENV === 'production' && EXTRACTOR_API_TOKEN.length < 32) {
@@ -649,7 +646,6 @@ function getPoolRelayChecks() {
   return {
     serviceIdValid: /^[a-zA-Z0-9_-]{2,40}$/.test(ROUTING_SERVICE_ID),
     extractorTokenLengthValid: EXTRACTOR_API_TOKEN.length >= 32,
-    mediaSecretLengthValid: MEDIA_TOKEN_SECRET.length >= 32,
     usageUrlValid,
   };
 }
@@ -657,7 +653,6 @@ function getPoolRelayChecks() {
 function isPoolRelayReady(checks = getPoolRelayChecks()) {
   return checks.serviceIdValid
     && checks.extractorTokenLengthValid
-    && checks.mediaSecretLengthValid
     && checks.usageUrlValid;
 }
 
@@ -698,7 +693,7 @@ async function reportRelayUsage(bytes) {
   }
 }
 
-async function authorizeRelayRequest() {
+async function authorizeRelayRequest(ticket, mediaToken) {
   const authorizationUrl = new URL(ROUTING_USAGE_URL);
   authorizationUrl.pathname = '/_internal/authorize';
   const response = await fetch(authorizationUrl, {
@@ -707,12 +702,18 @@ async function authorizeRelayRequest() {
       Authorization: `Bearer ${EXTRACTOR_API_TOKEN}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ serviceId: ROUTING_SERVICE_ID }),
+    body: JSON.stringify({ serviceId: ROUTING_SERVICE_ID, ticket, mediaToken }),
     signal: AbortSignal.timeout(5000),
   });
-  if (!response.ok) return false;
+  if ([400, 403, 410, 429].includes(response.status)) {
+    return { allowed: false, status: response.status };
+  }
+  if (!response.ok) throw new Error(`Worker authorization failed: ${response.status}`);
   const result = await response.json();
-  return result.allowed === true;
+  if (result.allowed !== true || typeof result.media?.url !== 'string') {
+    throw new Error('Worker returned an invalid relay authorization');
+  }
+  return { allowed: true, media: result.media };
 }
 
 app.all('/media-relay/:token', async (req, res) => {
@@ -723,30 +724,22 @@ app.all('/media-relay/:token', async (req, res) => {
     return res.status(503).send('Render pool reporting is not configured');
   }
 
-  let ticket;
+  let media;
   try {
-    ticket = await readRelayTicket(req.query.ticket, MEDIA_TOKEN_SECRET);
-  } catch (error) {
-    return res.status(403).send(error.message);
-  }
-  if (ticket.serviceId !== ROUTING_SERVICE_ID || ticket.mediaToken !== req.params.token) {
-    return res.status(403).send('relay ticket does not match this service or media link');
-  }
-  try {
-    if (!await authorizeRelayRequest()) {
-      return res.status(429).send('Render service has reached its monthly bandwidth cutoff');
+    const authorization = await authorizeRelayRequest(req.query.ticket, req.params.token);
+    if (!authorization.allowed) {
+      const messages = {
+        400: 'invalid relay authorization',
+        403: 'invalid relay authorization',
+        410: 'media link expired',
+        429: 'Render service has reached its monthly bandwidth cutoff',
+      };
+      return res.status(authorization.status).send(messages[authorization.status]);
     }
+    media = authorization.media;
   } catch (error) {
     console.error('Render pool authorization check failed:', error.message);
     return res.status(503).send('Render pool authorization is unavailable');
-  }
-
-  let media;
-  try {
-    media = await readMediaToken(req.params.token, MEDIA_TOKEN_SECRET);
-  } catch (error) {
-    const status = error.message === 'Media link expired' ? 410 : 403;
-    return res.status(status).send(error.message);
   }
 
   const controller = new AbortController();

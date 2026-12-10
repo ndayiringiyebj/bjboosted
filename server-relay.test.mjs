@@ -58,8 +58,22 @@ test('Render relay requires a service ticket, checks quota, and reports streamed
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
     events.push({ path: req.url, body });
+    if (req.url === '/_internal/authorize' && (!body.ticket || !body.mediaToken)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'invalid relay authorization' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(req.url === '/_internal/authorize' ? { allowed: true } : { ok: true }));
+    res.end(JSON.stringify(req.url === '/_internal/authorize'
+      ? {
+          allowed: true,
+          media: {
+            url: `http://127.0.0.1:${sourcePort}/video.mp4`,
+            ref: 'https://player.example/embed/1',
+            name: 'Sample.mp4',
+          },
+        }
+      : { ok: true }));
   });
   const sourcePort = await listen(source);
   const controlPort = await listen(control);
@@ -95,7 +109,6 @@ test('Render relay requires a service ticket, checks quota, and reports streamed
         PORT: String(nodePort),
         CACHE_DIR: cacheDir,
         EXTRACTOR_API_TOKEN: extractorToken,
-        MEDIA_TOKEN_SECRET: mediaSecret,
         ROUTING_SERVICE_ID: 'render-test',
         ROUTING_USAGE_URL: `http://127.0.0.1:${controlPort}/_internal/usage`,
         ALLOWED_ORIGINS: 'https://site.example',
@@ -110,7 +123,6 @@ test('Render relay requires a service ticket, checks quota, and reports streamed
     assert.deepEqual(health.poolChecks, {
       serviceIdValid: true,
       extractorTokenLengthValid: true,
-      mediaSecretLengthValid: true,
       usageUrlValid: true,
     });
     assert.equal(JSON.stringify(health).includes(extractorToken), false);
@@ -131,9 +143,10 @@ test('Render relay requires a service ticket, checks quota, and reports streamed
     assert.equal(response.headers.get('access-control-allow-origin'), 'https://site.example');
     assert.equal(await response.text(), 'video bytes');
     assert.equal(upstreamRequest.headers.range, 'bytes=0-10');
-    assert.deepEqual(events[0], {
+    const authorizeEvent = events.find(event => event.path === '/_internal/authorize' && event.body.ticket === ticket);
+    assert.deepEqual(authorizeEvent, {
       path: '/_internal/authorize',
-      body: { serviceId: 'render-test' },
+      body: { serviceId: 'render-test', ticket, mediaToken },
     });
 
     const deadline = Date.now() + 3000;
@@ -167,7 +180,6 @@ test('health endpoint identifies invalid pool settings without exposing secrets'
       PORT: String(port),
       CACHE_DIR: cacheDir,
       EXTRACTOR_API_TOKEN: extractorToken,
-      MEDIA_TOKEN_SECRET: mediaSecret,
       ROUTING_SERVICE_ID: 'invalid id',
       ROUTING_USAGE_URL: 'https://bjbeta-api.hopeonbj.workers.dev/_internal/usage',
     },
@@ -186,7 +198,6 @@ test('health endpoint identifies invalid pool settings without exposing secrets'
   assert.deepEqual(health.poolChecks, {
     serviceIdValid: false,
     extractorTokenLengthValid: true,
-    mediaSecretLengthValid: true,
     usageUrlValid: true,
   });
   assert.equal(JSON.stringify(health).includes(extractorToken), false);

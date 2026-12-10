@@ -1,4 +1,9 @@
-import { createMediaToken, createRelayTicket, readMediaToken } from './media-token.js';
+import {
+  createMediaToken,
+  createRelayTicket,
+  readMediaToken,
+  readRelayTicket,
+} from './media-token.js';
 import { ROUTING_DASHBOARD } from './dashboard.js';
 import {
   chooseService,
@@ -359,7 +364,7 @@ export default {
 
     if (url.pathname === '/_internal/authorize') {
       if (request.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
-      if (!env.ROUTING_DB || !hasExtractorToken(env)) {
+      if (!env.ROUTING_DB || !hasExtractorToken(env) || !env.MEDIA_TOKEN_SECRET) {
         return jsonResponse({ error: 'routing authorization is not configured' }, 503);
       }
       if (!isAuthorized(request, env.EXTRACTOR_API_TOKEN)) {
@@ -371,8 +376,26 @@ export default {
       } catch {
         return jsonResponse({ error: 'request body must be valid JSON' }, 400);
       }
-      if (typeof body?.serviceId !== 'string' || !/^[a-zA-Z0-9_-]{2,40}$/.test(body.serviceId)) {
-        return jsonResponse({ error: 'invalid routing service' }, 400);
+      if (
+        typeof body?.serviceId !== 'string'
+        || !/^[a-zA-Z0-9_-]{2,40}$/.test(body.serviceId)
+        || typeof body.ticket !== 'string'
+        || body.ticket.length > 8192
+        || typeof body.mediaToken !== 'string'
+        || body.mediaToken.length > 4096
+      ) {
+        return jsonResponse({ error: 'invalid relay authorization' }, 400);
+      }
+      let media;
+      try {
+        const ticket = await readRelayTicket(body.ticket, env.MEDIA_TOKEN_SECRET);
+        if (ticket.serviceId !== body.serviceId || ticket.mediaToken !== body.mediaToken) {
+          return jsonResponse({ error: 'invalid relay authorization' }, 403);
+        }
+        media = await readMediaToken(body.mediaToken, env.MEDIA_TOKEN_SECRET);
+      } catch (error) {
+        const status = error.message === 'Media link expired' ? 410 : 403;
+        return jsonResponse({ error: 'invalid relay authorization' }, status);
       }
       try {
         const services = await listServices(env.ROUTING_DB);
@@ -382,7 +405,12 @@ export default {
         if (usedBytes >= MONTHLY_CUTOFF_BYTES) {
           return jsonResponse({ error: 'routing service reached its bandwidth cutoff' }, 429);
         }
-        return jsonResponse({ allowed: true, usedBytes, cutoffBytes: MONTHLY_CUTOFF_BYTES });
+        return jsonResponse({
+          allowed: true,
+          usedBytes,
+          cutoffBytes: MONTHLY_CUTOFF_BYTES,
+          media,
+        });
       } catch (error) {
         console.error('Render pool authorization check failed:', error);
         return jsonResponse({ error: 'routing authorization failed' }, 500);
