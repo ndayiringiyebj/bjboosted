@@ -63,6 +63,19 @@ async function retryOnTimeout(operation) {
       await new Promise(resolve => setTimeout(resolve, 300));
     }
   }
+
+  function openDriveLabel(rawUrl) {
+    try {
+      const filename = new URL(rawUrl).pathname.split('/').filter(Boolean).at(-1);
+      if (!filename) return null;
+      return decodeURIComponent(filename)
+        .replace(/\.mp4$/i, '')
+        .replace(/^CINEBETA\s*[-–—]\s*/i, '')
+        .trim() || null;
+    } catch {
+      return null;
+    }
+  }
 }
 
 async function mapConcurrent(items, concurrency, worker) {
@@ -316,10 +329,39 @@ function collectFromHtml(html) {
 
   // direct file urls
   for (const match of html.matchAll(/https?:\/\/[^"'\s<>]+?\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?/gi)) {
-    direct.add(match[0]);
+    try {
+      if (new URL(match[0]).hostname.toLowerCase() !== 'od.lk') direct.add(match[0]);
+    } catch {}
   }
 
   return { slugs, iframes, direct };
+}
+
+function collectCinebetaDownloadServers(html) {
+  const servers = [];
+  const seen = new Set();
+  for (const tag of html.match(/<button\b[^>]*>/gi) || []) {
+    const url = tag.match(/data-url="([^"]+)"/i)?.[1]?.replace(/&amp;/gi, '&');
+    const name = tag.match(/data-name="([^"]*)"/i)?.[1]?.trim();
+    if (!url || !/^https?:\/\/[^"'\s]+?\.(?:m3u8|mp4)(?:\?[^"'\s]*)?$/i.test(url)) continue;
+    const directUrl = openDriveApiUrl(url);
+    if (!directUrl || seen.has(directUrl)) continue;
+    seen.add(directUrl);
+    servers.push({ label: name || openDriveLabel(url) || 'download', url: directUrl, proxy: false });
+  }
+  return servers;
+}
+
+function openDriveApiUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.hostname.toLowerCase() !== 'od.lk') return null;
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (parts[0] !== 'd' || !parts[1] || !/^[A-Za-z0-9_-]+$/.test(parts[1])) return null;
+    return `https://web.opendrive.com/api/v1/download/file.json/${parts[1]}?inline=0`;
+  } catch {
+    return null;
+  }
 }
 
 function abyssSlugFromUrl(rawUrl) {
@@ -462,6 +504,7 @@ async function extractPage(pageUrl) {
 
   const pageTitle = (html.match(/<title>([^<]*)<\/title>/i)?.[1] || '').trim();
   const { slugs, iframes, direct } = collectFromHtml(html);
+  const cinebetaDownloadServers = collectCinebetaDownloadServers(html);
   const dooplayOptions = collectDooplayOptions(html);
 
   const episodes = [];
@@ -587,7 +630,12 @@ async function extractPage(pageUrl) {
     page: pageUrl,
     pageTitle,
     episodes: groupEpisodeParts(episodes),
-    direct: [...direct].map(u => ({ label: 'direct', url: u, referer: pageUrl })),
+    direct: [
+      ...cinebetaDownloadServers.map(server => ({ ...server, referer: pageUrl })),
+      ...[...direct]
+        .filter(url => !cinebetaDownloadServers.some(server => server.url === url))
+        .map(url => ({ label: 'direct', url, referer: pageUrl })),
+    ],
     extra,
   };
 }

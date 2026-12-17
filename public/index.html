@@ -43,13 +43,14 @@
 <body>
 <header>
   <h1>BJBETA <span>Video URL Extractor</span></h1>
-  <div class="sub">Paste the page where the video is embedded (e.g. a <code>play.php?id=…</code> link). The app finds the players, decrypts them and gives you the direct file URLs.</div>
+  <div class="sub">Paste a supported video page. The app finds available player sources, creates preview and download links, and provides direct upload links when available.</div>
 </header>
 
 <main>
   <div class="bar">
-    <input id="url" type="text" placeholder="https://www.cinebeta.net/reba/v/player/play.php?id=cb_…" autocomplete="off" spellcheck="false" />
+    <input id="url" type="text" placeholder="https://www.cinebeta.net/reba/download/video/file.php?id=cb_…" autocomplete="off" spellcheck="false" />
     <button id="go">Extract</button>
+    <button id="export-json" class="ghost" disabled>Export JSON</button>
   </div>
   <p class="hint">Tip: enter a player page, an episode page, a direct <code>player.abyssplayer.com/…</code> link, a QS <code>abysscdn.com/?v=…</code> link, or an AgasobanuyeTimes TV watch page.</p>
 
@@ -57,13 +58,50 @@
   <div id="out"></div>
 </main>
 
-<footer>Runs locally on your machine · previews and downloads are proxied with the correct Referer header</footer>
+<footer>Powered by Cloudflare Workers and Browser Run · previews and downloads use signed Cloudflare links</footer>
 
 <script>
 const $ = (s) => document.querySelector(s);
-const out = $('#out'), status = $('#status'), btn = $('#go'), input = $('#url');
+const out = $('#out'), status = $('#status'), btn = $('#go'), input = $('#url'), exportBtn = $('#export-json');
+let extractedData = null;
 
 function setStatus(t, isErr) { status.textContent = t || ''; status.className = 'status' + (isErr ? ' err' : ''); }
+
+function exportSources(data) {
+  const exported = [];
+  const addSource = (source, episodeNumber) => {
+    if (source?.url) exported.push({ url: source.url, episodeNumber });
+  };
+
+  for (const [episodeIndex, episode] of (data.episodes || []).entries()) {
+    const episodeNumber = episodeIndex + 1;
+    if (Array.isArray(episode.parts)) {
+      for (const part of episode.parts) {
+        for (const source of part.sources || []) addSource(source, episodeNumber);
+      }
+    } else {
+      for (const source of episode.sources || []) addSource(source, episodeNumber);
+    }
+  }
+
+  const otherEpisodeNumber = (data.episodes || []).length + 1;
+  for (const source of [...(data.direct || []), ...(data.extra || [])]) {
+    addSource(source, otherEpisodeNumber);
+  }
+  return exported;
+}
+
+function downloadJson(data) {
+  const blob = new Blob([JSON.stringify(exportSources(data), null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'sources.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -72,15 +110,9 @@ function el(tag, cls, text) {
   return e;
 }
 
-function filename(title, label) {
-  const base = String(title || 'video').replace(/\.mp4$/i, '').replace(/\s*-\s*$/,'').trim() || 'video';
-  const q = String(label || '').trim();
-  return (q ? `${base} - ${q}` : base).replace(/[\\/:*?"<>|]+/g, '_') + '.mp4';
-}
-
-function renderSource(ep, s) {
+function renderSource(s) {
   const row = el('div', 'row');
-  row.appendChild(el('div', 'ql', s.label || 'file'));
+  row.appendChild(el('div', 'ql', s.label || s.name || 'file'));
   row.appendChild(el('div', 'url', s.url));
 
   const preview = el('button', 'ghost small', 'Preview');
@@ -103,8 +135,7 @@ function renderSource(ep, s) {
       return;
     }
 
-    const q = new URLSearchParams({ url: s.url, ref: s.referer || ep.playerUrl || '' });
-    video.src = '/preview?' + q.toString();
+    video.src = s.previewUrl || s.url;
     previewPanel.hidden = false;
     preview.textContent = 'Hide preview';
     previewMessage.textContent = '';
@@ -119,9 +150,8 @@ function renderSource(ep, s) {
 
   const dl = el('button', 'small', 'Download');
   dl.onclick = () => {
-    const q = new URLSearchParams({ url: s.url, ref: s.referer || ep.playerUrl || '', name: filename(ep.title || ep.name, s.label) });
     const a = document.createElement('a');
-    a.href = '/download?' + q.toString();
+    a.href = s.downloadUrl || s.url;
     document.body.appendChild(a); a.click(); a.remove();
     dl.textContent = 'Downloading…';
     setTimeout(() => dl.textContent = 'Download', 2500);
@@ -134,14 +164,34 @@ function renderSource(ep, s) {
     setTimeout(() => cp.textContent = 'Copy URL', 1600);
   };
 
+  let uploadUrl = s.uploadUrl;
+  if (!uploadUrl && s.url) {
+    const sourceUrl = new URL(s.url, window.location.href);
+    if (!(sourceUrl.origin === window.location.origin && /^\/v1\/media\//.test(sourceUrl.pathname))) {
+      uploadUrl = s.url;
+    }
+  }
+  const copyUpload = el('button', 'ghost small', uploadUrl ? 'Copy upload URL' : 'Upload URL unavailable');
+  copyUpload.disabled = !uploadUrl;
+  copyUpload.title = uploadUrl
+    ? 'Copy this URL for remote imports. It tries the source directly, then uses a configured Render relay if needed.'
+    : 'This API response does not include the direct source URL yet.';
+  copyUpload.onclick = async () => {
+    try { await navigator.clipboard.writeText(uploadUrl); copyUpload.textContent = 'Copied!'; }
+    catch { window.prompt('Copy the upload URL:', uploadUrl); }
+    setTimeout(() => copyUpload.textContent = 'Copy upload URL', 1600);
+  };
+
   row.appendChild(preview);
-  row.appendChild(dl); row.appendChild(cp);
+  row.appendChild(dl); row.appendChild(cp); row.appendChild(copyUpload);
   row.appendChild(previewPanel);
   return row;
 }
 
 function render(data) {
   out.innerHTML = '';
+  extractedData = data;
+  exportBtn.disabled = exportSources(data).length === 0;
   const eps = (data.episodes || []).filter(e => e);
   const extras = [...(data.direct || []), ...(data.extra || [])];
   if (!eps.length && !extras.length) {
@@ -168,12 +218,8 @@ function render(data) {
         } else {
           if (part.error) partCard.appendChild(el('div', 'err', 'Some sources may be missing: ' + part.error));
           partCard.appendChild(el('span', 'badge', `${sources.length} source${sources.length === 1 ? '' : 's'}`));
-          const sourceEpisode = {
-            ...part,
-            title: `${ep.title || ep.name || 'Episode'} - ${part.title || part.name || 'Part'}`,
-          };
           for (const source of sources) {
-            partCard.appendChild(renderSource(sourceEpisode, source));
+            partCard.appendChild(renderSource(source));
             n++;
           }
         }
@@ -187,7 +233,7 @@ function render(data) {
         if (ep.error) card.appendChild(el('div', 'err', 'Some sources may be missing: ' + ep.error));
         const badge = el('span', 'badge', `${sources.length} source${sources.length === 1 ? '' : 's'}`);
         card.insertBefore(badge, card.children[1] || null);
-        for (const source of sources) { card.appendChild(renderSource(ep, source)); n++; }
+        for (const source of sources) { card.appendChild(renderSource(source)); n++; }
       }
     }
     out.appendChild(card);
@@ -196,7 +242,7 @@ function render(data) {
   if (extras.length) {
     const card = el('div', 'card');
     card.appendChild(el('h2', '', 'Other sources'));
-    for (const s of extras) { card.appendChild(renderSource({ title: data.pageTitle || 'video' }, s)); n++; }
+    for (const s of extras) { card.appendChild(renderSource(s)); n++; }
     out.appendChild(card);
   }
 
@@ -207,10 +253,12 @@ async function extract() {
   const url = input.value.trim();
   if (!url) { setStatus('Paste a page URL first.', true); return; }
   btn.disabled = true;
-  setStatus('Fetching page and decrypting players… (a few seconds)');
+  extractedData = null;
+  exportBtn.disabled = true;
+  setStatus('Fetching page and resolving players… (this may take a little while)');
   out.innerHTML = '';
   try {
-    const res = await fetch('/api/extract', {
+    const res = await fetch('/v1/extract', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url }),
@@ -226,6 +274,7 @@ async function extract() {
 }
 
 btn.onclick = extract;
+exportBtn.onclick = () => { if (extractedData) downloadJson(extractedData); };
 input.addEventListener('keydown', (e) => { if (e.key === 'Enter') extract(); });
 input.focus();
 </script>

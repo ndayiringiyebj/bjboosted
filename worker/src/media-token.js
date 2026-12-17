@@ -43,7 +43,14 @@ export async function createMediaToken(payload, secret, options = {}) {
     url: validateHttpUrl(payload.url, 'media URL'),
     ref: payload.ref ? validateHttpUrl(payload.ref, 'referer') : '',
     name: String(payload.name || 'video.mp4').slice(0, 150),
+    ...(options.serviceId === undefined ? {} : { serviceId: options.serviceId }),
   };
+  if (safePayload.serviceId !== undefined && (
+    typeof safePayload.serviceId !== 'string'
+    || !/^[a-zA-Z0-9_-]{2,40}$/.test(safePayload.serviceId)
+  )) {
+    throw new Error('Invalid routing service ID');
+  }
   const encodedPayload = encodeBase64Url(textEncoder.encode(JSON.stringify(safePayload)));
   const key = await getSigningKey(secret, ['sign']);
   const signature = await crypto.subtle.sign('HMAC', key, textEncoder.encode(encodedPayload));
@@ -79,6 +86,12 @@ export async function readMediaToken(token, secret, options = {}) {
   payload.url = validateHttpUrl(payload.url, 'media URL');
   payload.ref = payload.ref ? validateHttpUrl(payload.ref, 'referer') : '';
   payload.name = String(payload.name || 'video.mp4').slice(0, 150);
+  if (payload.serviceId !== undefined && (
+    typeof payload.serviceId !== 'string'
+    || !/^[a-zA-Z0-9_-]{2,40}$/.test(payload.serviceId)
+  )) {
+    throw new Error('Invalid media token');
+  }
   return payload;
 }
 

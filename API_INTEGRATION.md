@@ -51,11 +51,21 @@ Each source includes:
 | `url` | Alias for `previewUrl`; use `previewUrl` for clarity. |
 | `previewUrl` | Signed URL to use as the video player's `src`. Supports byte ranges for seeking. |
 | `downloadUrl` | Signed URL that serves the source as a download. |
+| `uploadUrl` | Signed BJBETA URL for remote import. Cloudflare supplies the source Referer without requiring the importer to set one. Already-direct sources such as OpenDrive continue to use `url`. |
 
 Episode and part sources may also have `title` or `name` on their parent. These
-URLs are signed BJBETA links, not the original media host URLs. In Render-pool mode,
-the Worker redirects the browser to the selected Render service, which streams the
-video bytes and reports usage back to the Worker.
+URLs are signed BJBETA links, not the original media host URLs. The Worker streams
+video bytes directly from the signed source, preserving byte-range requests for
+seeking. Existing links pinned to former Render services are also handled this way.
+For remote URL imports, use `uploadUrl` instead of `previewUrl`. Cloudflare first
+fetches the source with its stored Referer and forwards Range requests. Video
+bytes still pass through Cloudflare, so this avoids Render bandwidth on successful
+direct fetches but is not a zero-transfer link. If the source rejects Cloudflare's
+request, the Worker falls back to a configured, healthy Render relay. The staging
+environment currently has no Render relay configured, so sources it cannot fetch
+directly will fail. The URL serves the source's content type and a `.mp4` download
+filename when available. Already-direct sources such as OpenDrive continue to use
+their existing URL.
 
 ## Browser integration example
 
@@ -165,9 +175,8 @@ form.addEventListener('submit', async event => {
   only while the same `MEDIA_TOKEN_SECRET` remains configured on the Worker and the
   upstream media source still exists and permits access; BJBETA cannot guarantee
   that a third-party source URL will work forever.
-- A `download=1` request falls back to the preview stream if the extractor's download
-  route returns a non-success status. A downloader that needs a specific saved
-  filename should set its own `Content-Disposition` header when streaming the result.
+- Download links use the same signed media route with `?download=1`; the Worker
+  forwards range requests and supplies the saved filename.
 - Do not put `EXTRACTOR_API_TOKEN` or `MEDIA_TOKEN_SECRET` in browser code. They are
   server-side secrets and are not needed for this integration.
 - CORS controls which browser origins can read responses; it is not API
@@ -175,3 +184,12 @@ form.addEventListener('submit', async event => {
   appropriately configured.
 - The API returns errors as JSON, for example `{"error":"URL must be HTTPS and use an allowed source host"}`.
   Check `response.ok` and show the returned error to the user.
+
+## Endpoints
+
+- `POST /v1/extract` — extract sources from an allowed HTTPS page URL.
+- `POST /api/extract` — compatibility alias for `/v1/extract`.
+- `GET /v1/upload/<signed-token>` — stream a remote-import URL through Cloudflare with the stored source Referer, bypassing Render.
+- `GET /v1/media/<signed-token>` — stream a preview, forwarding Range requests.
+- `GET /v1/media/<signed-token>?download=1` — stream a named download.
+- `GET /health` — Worker health check, including the configured extraction runtime.

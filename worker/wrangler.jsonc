@@ -4,10 +4,21 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-15",
   "workers_dev": true,
+  "assets": {
+    "directory": "../public",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/*"
+    ]
+  },
+  "browser": {
+    "binding": "BROWSER",
+    "remote": true
+  },
   "vars": {
     "ALLOWED_ORIGINS": "https://ingwetvfilms.com",
     "SOURCE_HOSTS": "cinebeta.net,abyssplayer.com,player.abyssplayer.com,player.abyss.to,abysscdn.com,ingwetvfilms.com,agasobanuyetimes.com",
-    "EXTRACTOR_API_URL": "https://bjbeta.onrender.com"
+    "CLOUDFLARE_ONLY": "false"
   },
   "d1_databases": [
     {

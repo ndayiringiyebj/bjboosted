@@ -1,6 +1,6 @@
 ALLOWED_ORIGINS=https://ingwetvfilms.com
 SOURCE_HOSTS=cinebeta.net,player.abyssplayer.com,player.abyss.to,abysscdn.com,ingwetvfilms.com
-EXTRACTOR_API_URL=http://127.0.0.1:8787
-EXTRACTOR_API_TOKEN=replace-with-a-random-secret-at-least-32-characters-long
 MEDIA_TOKEN_SECRET=replace-with-a-random-secret-at-least-32-characters-long
 ROUTING_ADMIN_TOKEN=replace-with-a-random-secret-at-least-32-characters-long
+ROUTING_ADMIN_USERNAME=admin
+ROUTING_ADMIN_PASSWORD=replace-with-a-strong-admin-password

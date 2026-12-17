@@ -1,143 +1,169 @@
 # BJBETA Video Extractor and API
 
-BJBETA extracts supported video sources from a page, presents each available quality,
-and can preview or download the source. The local app and the hosted API both use the
-existing Node.js extractor. In production, a Cloudflare Worker fronts a separately
-hosted Node.js service; Cloudflare Containers, Docker, and WSL are not required.
+BJBETA's public API and routing layer run on Cloudflare Workers. In production,
+the Worker routes extraction and media playback through a pool of Render services.
+Cloudflare Browser Run and direct-source playback remain available as an optional
+Cloudflare-only mode, but are not the current production playback path. Remote
+upload URLs can use a separate Cloudflare Worker stream that bypasses Render.
 
-The extractor recognizes CineBeta/AbyssPlayer links (including QS buttons that use
-`abysscdn.com/?v=<slug>`), Dooplay movie server buttons, direct media links, and
-supported iframe embeds. It returns sources exposed by each player; hosts that
-require human verification are not bypassed.
-AgasobanuyeTimes `/watch/tv/<slug>` pages expose their episode and season player
-entries through the same supported-player extraction and preview flow.
-Timed-out page, player, and decrypt requests are retried once. Entries that still
-fail are returned with an error instead of being omitted.
+Supported inputs include CineBeta/AbyssPlayer pages (including QS `abysscdn.com`
+links), Dooplay server buttons, direct media links, supported iframes,
+AgasobanuyeTimes `/watch/tv/<slug>` pages. Sources that require human verification
+are not bypassed.
 
-## Run locally
+## Current Render-pool algorithm
 
-    npm install
-    npm start
+The public hostname remains `https://bjbeta-api.hopeonbj.workers.dev`; IngweTV's
+saved links and database do not need to be rewritten.
 
-Or double-click `start.bat`, then open http://localhost:8787.
+1. **Extraction:** the Worker reads enabled Render services from D1, excludes
+   services at their configured monthly cutoff, then tries the eligible service
+   with the lowest recorded usage. Ties are resolved by service ID. Before use, a
+   service must pass an authenticated `GET /api/health` check and return both
+   `ok: true` and `poolReady: true`. Health, network, and upstream 5xx failures
+   cause the Worker to try another eligible service. On success, the Worker signs
+   each media URL with the stable `MEDIA_TOKEN_SECRET` and records the selected
+   Render service ID in the signed token.
+2. **Playback:** the Worker validates the signed token and tries its pinned Render
+   service first. Its health check has a 2.5-second timeout. If that service is
+   unhealthy or its relay fails, the Worker checks eligible fallback services
+   concurrently (also with 2.5-second health timeouts) rather than waiting on
+   accounts one-by-one. It then tries healthy services in order: accounts marked
+   **Fresh account: prioritize only during playback failover** first, followed by
+   normal accounts, with least-used and service ID as tie-breakers. Relay connection
+   setup is capped at 8 seconds per service; after response headers arrive, the
+   video stream is not subject to that connection timeout. The signed relay ticket
+   binds the media token to the selected service, and Range requests are forwarded
+   for seeking. Render streams the media and reports transferred bytes to the
+   Worker for D1 usage accounting. Older tokens without a pinned service prefer
+   `render-main`; if it is unavailable or at its cutoff, the Worker selects another
+   healthy service and uses its authenticated `/preview` route.
+3. **Fallback:** if every Render relay fails, playback falls back to a direct
+   request from the Worker to the signed source URL. That fallback can still fail
+   if the source provider rejects the request. Extraction returns an error when
+   no eligible Render service is available.
+4. **Remote uploads:** each relayed source also gets an `uploadUrl` that streams
+   from the Worker directly to the source with the stored Referer and Range
+   headers. It bypasses Render when the source accepts Cloudflare's request and is
+   suitable for URL-import services that cannot set a Referer themselves. Video
+   bytes still pass through Cloudflare; this avoids Render bandwidth accounting
+   and a relay hop, not network transfer altogether. If the source rejects the
+   Worker request, the Worker falls back to a configured, healthy Render relay.
+   The Cloudflare-only staging environment currently has no Render relay configured,
+   so sources it cannot fetch directly will fail.
 
-## Deploy the Node.js extractor
+The routing dashboard supports up to **15 Render services**. Each service has its
+own enabled state, recorded monthly usage, and cutoff (up to 1,000 GB). Add services
+through the BJBETA routing dashboard at `/admin`; use a unique service ID and enter
+the current month's Render usage when adding a service. The new-service usage seed
+currently accepts 0-20 GB. A service is not enabled unless its health check succeeds.
+Use the fresh-account checkbox when an account should be held for playback failover.
+This priority does not affect normal extraction selection or requests already
+successfully served by a pinned account. Existing services default to normal priority
+until explicitly marked.
 
-Deploy the project root as a regular Node.js web service on a host such as Render.
-For a Render Web Service, select Node as the runtime, use `npm ci` as the build
-command and `npm start` as the start command. Use Node.js 24.
+Keep the existing `MEDIA_TOKEN_SECRET` unchanged; rotating it invalidates saved
+links. The `/v1/extract` and `/v1/media/<token>` routes are unchanged, including
+for tokens already pinned to Render services.
 
-Set these environment variables on the Node service:
+## Cloudflare-only playback trial and rollback
 
-- `NODE_ENV=production`
-- `EXTRACTOR_API_TOKEN` = a new random secret of at least 32 characters
-- `EXTRACT_CONCURRENCY` (optional) = simultaneous AbyssPlayer episode decryptions (default `8`, maximum `8`)
+Cloudflare-only mode remains a staging trial, not the production media path.
+An earlier Browser Run implementation selected a Google Cloud Storage source that
+returned HTTP 403 with `UserProjectAccountProblem`; this was an upstream response,
+not evidence that this project uses Google billing. The staging extractor now
+loads player bundles the same way as the legacy Node/JSDOM extractor and matches
+its SSSRR source selection for the test player.
 
-The service must have a public HTTPS URL. Keep the token private; the Worker sends it
-when calling the extraction, preview, and download endpoints. The service rejects
-those requests unless they carry the matching token.
+The resulting SSSRR URL returns HTTP 206 for a ranged request from this machine
+when the player Referer is supplied. Staging's Cloudflare upload proxy still
+cannot fetch that source successfully, and staging has no Render relay configured,
+so its `/v1/upload` link currently returns HTTP 502. Configure a healthy Render
+relay in staging before relying on remote uploads from Referer-protected sources.
+No Google Cloud project or billing configuration was added.
 
-## Configure the approved Render service pool
+After switching playback back through Render, a ranged request for the test video
+returned HTTP 206 with `video/mp4` bytes. Production therefore uses
+`CLOUDFLARE_ONLY=false`: Cloudflare remains the public API/routing layer, while
+Render handles extraction and media relay. Do not enable Cloudflare-only production
+mode again without testing extraction and ranged playback against live sources.
 
-### Preserve existing BJBETA links
+## Add another Render service
 
-The public Worker hostname and `/v1/extract` and `/v1/media/<token>` paths stay
-unchanged. Existing signed media links remain valid only while the same
-`MEDIA_TOKEN_SECRET` is kept on the Worker. Render services ask the Worker to
-validate relay tickets and signed media links; they do not need that secret. Do not
-rotate the secret or remove the current Render service during rollout. While the D1 pool
-has no service records, the Worker continues using its existing
-`EXTRACTOR_API_URL` fallback. Keep the current service available until pool
-extraction, preview, byte-range seeking, and downloads have all been verified.
+Create a Render Web Service from this repository for each additional service. Use:
 
-The Worker can route extraction and video playback across Render services registered
-in its D1 database (up to four approved Render accounts). It chooses the healthy
-service with the lowest measured relay usage and stops assigning new media links to
-that service at 4.5 GB for the current UTC month. The video response is redirected
-to Render so the Worker does not relay the video bytes.
+**Build Command**
 
-Deploy the same Node service to each Render account. Use the same
-`EXTRACTOR_API_TOKEN` on every pool member. Keep `MEDIA_TOKEN_SECRET` only in the
-Worker environment. Set these additional variables on each Render member:
+```text
+npm ci --omit=dev --no-audit --no-fund
+```
 
-- `ROUTING_SERVICE_ID` = a unique ID, such as `render-main`
-- `ROUTING_USAGE_URL` = `https://bjbeta-api.hopeonbj.workers.dev/_internal/usage`
-- `ALLOWED_ORIGINS` = the website origin, such as `https://ingwetvfilms.com`
+**Start Command**
 
-The service's `/api/health` response reports `poolReady: true` only when these
-settings are valid. Its `poolChecks` object identifies invalid service ID,
-extractor-token length, or usage URL settings without returning secret values. In the Worker
-environment, set `ROUTING_ADMIN_TOKEN` to a
-separate random secret of at least 32 characters. From `worker`, apply the D1 schema:
+```text
+node server.mjs
+```
 
-    npm run db:migrate:remote
+Do not use the root `npm start` script for a Render service; it starts Wrangler
+development mode, not the Node extractor.
 
-Open `https://bjbeta-api.hopeonbj.workers.dev/admin`, enter the admin token, and add
-each Render service with the same ID as its `ROUTING_SERVICE_ID`. Only HTTPS
-`*.onrender.com` service origins are accepted.
+Configure these environment variables on every Render service:
 
-When adding a service, enter its current-month bandwidth usage in GB from Render
-Metrics. The Worker verifies the service's `/api/health` response before enabling
-it, and rejects it without saving if it is not pool-ready. The dashboard then counts
-bytes served by each Node service, with usage updates sent in 16 MB
-increments and when a response ends. Each relay request also checks the Worker's
-cutoff authorization, so an old direct Render URL cannot keep starting requests
-after its service reaches the limit. This is still an application-side estimate, not
-Render's billing meter; active streams, concurrent traffic, and delayed reports can
-exceed the cutoff. Keep watching Render's own workspace bandwidth graph and leave
-more headroom if needed.
-Cloudflare D1's Free plan has daily read/write limits; the pool stores only one usage
-row per service per month, but each usage report writes an update.
-The dashboard's usage month rolls over at UTC calendar-month boundaries; if Render's
-workspace quota resets on a different schedule, adjust the baseline to match Render
-Metrics at its reset.
+| Variable | Value |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `EXTRACTOR_API_TOKEN` | Shared secret of at least 32 characters; must match the Worker secret |
+| `ROUTING_SERVICE_ID` | Unique service ID, exactly matching its routing-dashboard ID |
+| `ROUTING_USAGE_URL` | `https://bjbeta-api.hopeonbj.workers.dev/_internal/usage` |
+| `ALLOWED_ORIGINS` | `https://ingwetvfilms.com` |
 
-## Deploy the Cloudflare Worker API
+Render supplies `PORT`. Keep secrets in Render's environment settings and Cloudflare
+Worker secrets; never commit them or put them in website code.
 
-Keep `EXTRACTOR_API_URL` in `worker/wrangler.jsonc` as a fallback origin until the
-Render pool is populated. Set `ALLOWED_ORIGINS` to the website that will call the API
-and `SOURCE_HOSTS` to the approved source-page domains.
+## Deploy to Cloudflare
 
-From a terminal in `worker`:
+The Worker configuration keeps the Browser Run binding and serves the extractor
+page from Cloudflare assets for optional Cloudflare-only mode. The production
+setting is `CLOUDFLARE_ONLY=false`.
+
+When intentionally testing or using Cloudflare-only mode, Browser Run is
+usage-metered. Review Cloudflare's current Browser Run
+[pricing](https://developers.cloudflare.com/browser-run/pricing/) and
+[limits](https://developers.cloudflare.com/browser-run/limits/) before increasing
+refresh concurrency.
+
+From `worker`:
 
     npm install
     npx wrangler login
     npm run deploy
 
-No Docker CLI or Cloudflare Containers plan is needed. Wrangler prints the deployed
-Worker URL; the configured Worker name is `bjbeta-api`.
+The configured Worker name is `bjbeta-api`. The extractor interface at `/` and
+the extraction APIs at `/v1/extract` and `/api/extract` require the administrator
+login configured by `ROUTING_ADMIN_USERNAME` and `ROUTING_ADMIN_PASSWORD`.
+Signed media URLs at `/v1/media/<token>` remain available for previews and downloads.
 
-Add these secrets to the Worker. Use the same `EXTRACTOR_API_TOKEN` value you set on
-the Node service; generate a separate value for `MEDIA_TOKEN_SECRET`:
+Keep the existing `MEDIA_TOKEN_SECRET` value when deploying this migration. It is
+the signing key for saved URLs. `ROUTING_ADMIN_TOKEN` signs admin sessions,
+while `ROUTING_ADMIN_USERNAME` and `ROUTING_ADMIN_PASSWORD` are the required login
+credentials. Set the password as a Worker secret:
 
-    npx wrangler secret put EXTRACTOR_API_TOKEN
-    npx wrangler secret put MEDIA_TOKEN_SECRET
-    npx wrangler secret put ROUTING_ADMIN_TOKEN
+    npx wrangler secret put ROUTING_ADMIN_PASSWORD
 
-Generate a secret with:
+Never put these secrets in browser code.
 
-    node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
+## Run locally
 
-The configured API host is `https://bjbeta-api.hopeonbj.workers.dev`; use the URL
-Wrangler reports if your Cloudflare account has a different `workers.dev` subdomain.
-The host name should be updated in any site code that calls the API.
+Copy `worker/.dev.vars.example` to `worker/.dev.vars` and provide local values for
+`MEDIA_TOKEN_SECRET`, `ROUTING_ADMIN_TOKEN`, `ROUTING_ADMIN_USERNAME`, and
+`ROUTING_ADMIN_PASSWORD`. From `worker`:
 
-## Local Worker development
-
-Copy `worker/.dev.vars.example` to `worker/.dev.vars`. Set a real local
-`EXTRACTOR_API_TOKEN` in both `.dev.vars` and the Node process environment, plus a
-local `MEDIA_TOKEN_SECRET` in `.dev.vars`. The example points the Worker at
-`http://127.0.0.1:8787`, which is permitted for local development only.
-
-In one terminal, start the Node app with its token set:
-
-    $env:EXTRACTOR_API_TOKEN = "your-local-service-token"
-    npm start
-
-In a second terminal:
-
-    cd worker
+    npm install
     npm run dev
+
+Wrangler uses the configured Browser Run binding; local browser sessions require
+Cloudflare authentication when the binding is remote. Browser Run quotas and charges
+apply to remote sessions.
 
 Never commit `.dev.vars` or share its secrets.
 
@@ -198,8 +224,8 @@ for (const source of sources) {
 ```
 
 Add an element such as `<div id="video-results"></div>` to the page. A source also
-has `url`, which is an alias for `previewUrl`. The preview endpoint supports byte
-ranges for seeking. Preview and download links are non-expiring HMAC-signed bearer
+has `url`, which is an alias for `previewUrl`. The Worker media endpoint supports
+byte ranges for seeking. Preview and download links are non-expiring HMAC-signed bearer
 URLs; anyone with a link can use it. Keep the `MEDIA_TOKEN_SECRET` stable to preserve
 existing links, and only publish links where that access is intended. An upstream
 provider may still remove or expire its media URL, so BJBETA cannot guarantee that
@@ -214,8 +240,8 @@ page must use an HTTPS host listed in `SOURCE_HOSTS`. Never expose
 - `POST /v1/extract` — extract sources from an allowed HTTPS page URL.
 - `GET /v1/media/<signed-token>` — stream a preview, forwarding Range requests.
 - `GET /v1/media/<signed-token>?download=1` — request a named download. If the
-  extractor's download route fails, the Worker retries the preview stream so
-  downstream downloaders can still save it with their own filename.
+- `POST /api/extract` — compatibility alias for `/v1/extract`.
+- `GET /v1/media/<signed-token>?download=1` — stream a named download.
 - `GET /health` — Worker health check.
 
 The Worker accepts only HTTPS input URLs on configured source hosts. Update

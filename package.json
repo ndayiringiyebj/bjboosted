@@ -6,7 +6,7 @@
   "description": "Extract, preview, and download supported video sources.",
   "main": "server.mjs",
   "scripts": {
-    "start": "node server.mjs"
+    "start": "npm --prefix worker run dev"
   },
   "dependencies": {
     "express": "^4.21.2",

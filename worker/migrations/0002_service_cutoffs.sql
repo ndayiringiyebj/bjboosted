@@ -1,0 +1,2 @@
+ALTER TABLE routing_services
+ADD COLUMN cutoff_bytes INTEGER NOT NULL DEFAULT 4500000000;

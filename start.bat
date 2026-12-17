@@ -1,10 +1,10 @@
 @echo off
-title BJBETA Video Extractor
-cd /d "%~dp0"
+title BJBETA Cloudflare Worker
+cd /d "%~dp0worker"
 if not exist node_modules (
-  echo Installing dependencies, first run only...
+  echo Installing Worker dependencies, first run only...
   call npm install --no-fund --no-audit
 )
-start "" http://localhost:8787
-node server.mjs
+start "" http://localhost:8788
+call npm run dev
 pause
